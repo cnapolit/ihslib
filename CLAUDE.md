@@ -36,6 +36,20 @@ The reference program in Ghidra is named `streaming_client`. A few high-value cl
 - Audio in: `BInitializeMicrophone` `0x21e490`, `SendMicrophoneData` `0x1f805c`, `CMicrophoneAudioEncoder` `0x19b2d8`
 - Common gates: `IsStreaming`, `BStreamingInput`, `BStreamingMicrophone`
 
+### Steam Link for Raspberry Pi (a second reference)
+
+Valve's current Steam Link (`steamlink-rpi-bookworm-arm64-1.4.5.327.tar.gz` from media.steampowered.com; its index is
+`steamlink/rpi/bookworm/arm64/public_build.txt`) has no `streaming_client`: the streaming code is in `bin/shell`, stripped
+but with RTTI names and assertion strings. Ghidra vaddrs in it (not comparable with the ones above):
+
+- Unreliable data-channel receive window: insert `FUN_00273d60`, assembly `FUN_0026d130`, reassemble/expire/NACK
+  `FUN_00271aa0` (run on every network-loop pass), dispatch `FUN_002738e4` / `FUN_00271a00`, channel ctor `FUN_00273424`,
+  max delay set by start-video `FUN_003aa1a0` / start-audio `FUN_003aa2a4` through `FUN_00273824` (100 ms).
+- Video receive (sequence check, data-lost every 100 ms while waiting on a keyframe) `FUN_003b5144`; "Video overflow"
+  `FUN_003b4c10`; data-lost sender `FUN_003ae1f0`.
+
+`src/session/window.c` follows that window; its restart after 1024 unplaceable packets is ihslib's own.
+
 ## Project-specific conventions
 
 - Timestamps on the wire use `IHS_SessionPacketTimestamp()` units = `1/65536` second (see `src/session/packet.c:130`). Convert with `(value * 1000 / 65536)` for ms.

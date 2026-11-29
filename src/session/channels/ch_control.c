@@ -152,9 +152,15 @@ static void OnControlReceived(IHS_SessionChannel *channel, IHS_SessionPacket *pa
     switch (packet->header.type) {
         case IHS_SessionPacketTypeReliable:
         case IHS_SessionPacketTypeReliableFrag:
-            if (!IHS_SessionPacketsWindowAdd(window, packet)) {
-                IHS_SessionLog(channel->session, IHS_LogLevelError, "Control", "Frames window overflow");
-                IHS_SessionDisconnect(channel->session);
+            switch (IHS_SessionPacketsWindowAdd(window, packet)) {
+                case IHS_SessionPacketsWindowRefused:
+                case IHS_SessionPacketsWindowRestarted:
+                    /* Reliable messages can't be skipped: a control stream this far out of step is broken. */
+                    IHS_SessionLog(channel->session, IHS_LogLevelError, "Control", "Frames window overflow");
+                    IHS_SessionDisconnect(channel->session);
+                    break;
+                default:
+                    break;
             }
             IHS_SessionChannelPacketAck(channel, packet->header.packetId, true);
             break;

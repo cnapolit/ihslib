@@ -31,7 +31,12 @@
 
 #include "ihs_buffer_ext.h"
 
-#define DISCARD_DIFF IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(200)
+/*
+ * How far behind the newest packet a frame or gap may fall before it is given up on: Steam's 100 ms for the audio and
+ * video channels (0x1999, set by FUN_003aa1a0 / FUN_003aa2a4 through FUN_00273824). Steam adds half its ping on top
+ * (FUN_00271aa0); ihslib does not measure ping, and on a LAN that is about a millisecond.
+ */
+#define MAX_DELAY IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(100)
 
 static void DataThreadWorker(IHS_SessionChannelData *channel);
 
@@ -79,15 +84,23 @@ void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPack
     IHS_SessionPacketType type = packet->header.type;
     assert(type == IHS_SessionPacketTypeUnreliable || type == IHS_SessionPacketTypeUnreliableFrag);
     IHS_MutexLock(dataCh->windowLock);
-    if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
-        IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data", "%s channel items overflow! Available: %u",
-                       DataChannelName(channel->type), IHS_SessionPacketsWindowAvailable(dataCh->window));
-        IHS_SessionPacketsWindowDiscard(dataCh->window, 0);
-        IHS_SessionChannelDataLost(channel);
+    /* Steam drops what it can't place without a word (FUN_00273d60) and never reports a loss from this layer: the video
+     * channel asks for a keyframe once it sees the frame sequence jump. */
+    switch (IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
+        case IHS_SessionPacketsWindowRefused:
+            IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Data", "%s packet %u is too far ahead, dropped",
+                           DataChannelName(channel->type), packet->header.packetId);
+            break;
+        case IHS_SessionPacketsWindowRestarted:
+            IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data",
+                           "%s channel lost its place in the stream, starting again at packet %u",
+                           DataChannelName(channel->type), packet->header.packetId);
+            break;
+        default:
+            break;
     }
     IHS_CondSignal(dataCh->windowCond);
     IHS_MutexUnlock(dataCh->windowLock);
-    dataCh->lastPacketTimestamp = packet->header.sendTimestamp;
 }
 
 void IHS_SessionChannelDataLost(IHS_SessionChannel *channel) {
@@ -127,16 +140,20 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "%s channel started", channelName);
     while (!channel->interrupted) {
         IHS_MutexLock(channel->windowLock);
-        uint16_t discarded = IHS_SessionPacketsWindowDiscard(channel->window, DISCARD_DIFF);
-        if (discarded > 0) {
-            IHS_SessionLog(channel->base.session, IHS_LogLevelDebug, channelName, "Discarded %u packets", discarded);
-        }
         bool hasFrame;
-        while (!(hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame))) {
-            IHS_CondWait(channel->windowCond, channel->windowLock);
-            if (channel->interrupted) {
+        /* Every wakeup (each packet that arrives) gives up on what is too old before looking for a frame, as Steam's
+         * think does on every pass of its network loop (FUN_00271aa0): waiting on a frame that will never complete
+         * must not hold back the ones after it. */
+        for (;;) {
+            uint16_t lost = IHS_SessionPacketsWindowExpire(channel->window, MAX_DELAY);
+            if (lost > 0) {
+                IHS_SessionLog(channel->base.session, IHS_LogLevelDebug, channelName, "%u packets never arrived", lost);
+            }
+            hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame);
+            if (hasFrame || channel->interrupted) {
                 break;
             }
+            IHS_CondWait(channel->windowCond, channel->windowLock);
         }
         IHS_MutexUnlock(channel->windowLock);
         if (hasFrame) {

@@ -229,9 +229,10 @@ static void DataReceived(IHS_SessionChannel *channel, const IHS_SessionDataFrame
         IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Video", "Coming keyframe");
     }
     if (videoCh->states.waitingKeyFrame > 0) {
-        // Wait for 200ms after requesting keyframe. Then request again.
+        // Wait 100 ms after requesting a keyframe, then request again: Steam's video receive (FUN_003b5144) re-sends
+        // its data-lost message every 0x1999 (100 ms) while it waits.
         uint64_t now = IHS_TimerNow();
-        if (now - videoCh->states.waitingKeyFrame >= 200) {
+        if (now - videoCh->states.waitingKeyFrame >= 100) {
             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Keyframe wait timeout, re-request keyframe");
             IHS_SessionChannelDataLost(channel);
             videoCh->states.waitingKeyFrame = IHS_TimerNow();

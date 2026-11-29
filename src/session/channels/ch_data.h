@@ -47,8 +47,6 @@ typedef struct IHS_SessionChannelData {
     IHS_Thread *worker;
     bool interrupted;
     IHS_Mutex *lock;
-
-    uint32_t lastPacketTimestamp;
 } IHS_SessionChannelData;
 
 typedef struct IHS_SessionChannelDataClass {
