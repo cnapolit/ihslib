@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 #include "hid/manager.h"
 #include "hid/provider.h"
@@ -113,6 +114,91 @@ static void OpenCloseWorker(void *context) {
     }
 }
 
+/** A device that polls, whose memory says whether it is open. */
+typedef struct {
+    IHS_HIDDevice base;
+    atomic_bool polling;
+    atomic_int closes;
+} PolledDevice;
+
+static atomic_int polledFrees = 0;
+
+static IHS_HIDDevice *PolledAlloc(const IHS_HIDDeviceClass *cls) {
+    PolledDevice *device = calloc(1, sizeof(PolledDevice));
+    device->base.cls = cls;
+    return &device->base;
+}
+
+static void PolledFree(IHS_HIDDevice *device) {
+    assert(atomic_load(&((PolledDevice *) device)->closes) == 1);
+    atomic_fetch_add(&polledFrees, 1);
+    free(device);
+}
+
+static void PolledClose(IHS_HIDDevice *device) {
+    PolledDevice *polled = (PolledDevice *) device;
+    assert(!atomic_load(&polled->polling));
+    atomic_fetch_add(&polled->closes, 1);
+}
+
+static int PolledPoll(IHS_HIDDevice *device) {
+    PolledDevice *polled = (PolledDevice *) device;
+    atomic_store(&polled->polling, true);
+    assert(atomic_load(&polled->closes) == 0);
+    usleep(200);
+    atomic_store(&polled->polling, false);
+    return 0;
+}
+
+static const IHS_HIDDeviceClass PolledClass = {
+        .alloc = PolledAlloc,
+        .free = PolledFree,
+        .close = PolledClose,
+        .poll = PolledPoll,
+};
+
+static IHS_HIDDevice *ProviderOpenPolled(IHS_HIDProvider *provider, const char *path) {
+    (void) provider;
+    (void) path;
+    return IHS_HIDDeviceCreate(&PolledClass);
+}
+
+static const IHS_HIDProviderClass PolledProviderClass = {
+        .alloc = ProviderAlloc,
+        .free = ProviderFree,
+        .supportsDevice = ProviderSupportsDevice,
+        .openDevice = ProviderOpenPolled,
+        .enumerateDevices = ProviderEnumerate,
+};
+
+static void CloseWorker(void *context) {
+    IHS_HIDManagedDeviceClose(context);
+}
+
+/**
+ * The timer polls a device while two threads close it, as the host and a session that ends do. It was freed by each of
+ * them, under the poll. The last one stays open, for the session to close: that told the host over a channel that had
+ * been destroyed.
+ */
+static void TestCloseWhilePolled(void) {
+    IHS_Session *session = IHS_TestSessionCreate();
+    IHS_HIDProvider *provider = IHS_SessionHIDProviderCreate(&PolledProviderClass);
+    IHS_SessionHIDAddProvider(session, provider);
+    const int devices = 40;
+    for (int i = 0; i < devices; ++i) {
+        IHS_HIDManagedDevice *managed = IHS_HIDManagerOpenDevice(session->hidManager, "test://polled");
+        if (i == devices - 1) break;
+        // Some closed in the middle of a poll, some not.
+        usleep(i * 400);
+        IHS_Thread *other = IHS_ThreadCreate(CloseWorker, "ihs-close", managed);
+        IHS_HIDManagedDeviceClose(managed);
+        IHS_ThreadJoin(other);
+    }
+    IHS_SessionDestroy(session);
+    assert(atomic_load(&polledFrees) == devices);
+    IHS_SessionHIDProviderDestroy(provider);
+}
+
 static void FindWorker(void *context) {
     SharedState *state = context;
     // Span the same ID range the producer is allocating into. Find returns the slot if
@@ -168,6 +254,8 @@ int main() {
     IHS_HIDManagerRemoveProvider(manager, provider);
     IHS_SessionHIDProviderDestroy(provider);
     IHS_SessionDestroy(session);
+
+    TestCloseWhilePolled();
     IHS_Quit();
     return 0;
 }

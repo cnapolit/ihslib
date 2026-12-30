@@ -219,9 +219,7 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
 
     // Snapshot the open device list once under devicesLock. The snapshot pointers stay
     // valid for the rest of this function: closed slots are kept alive in the manager,
-    // and even devices that flip to closed mid-send still have a live struct (the inner
-    // IHS_HIDDevice may be gone, but we only touch managed->lock and managed->reportHolder
-    // below, both of which are owned by the outer struct).
+    // and even devices that flip to closed mid-send still have a live struct.
     size_t deviceCount;
     IHS_HIDManagedDevice **deviceSnapshot = IHS_HIDManagerSnapshotOpenDevices(session->hidManager, &deviceCount);
 
@@ -230,13 +228,13 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
         IHS_MutexLock(deviceSnapshot[i]->lock);
     }
 
-    IHS_ArrayListClear(&session->hidManager->inputReports);
+    IHS_HIDDeviceReportMessage **deviceReports = deviceCount > 0 ? calloc(deviceCount, sizeof(*deviceReports)) : NULL;
     for (size_t i = 0; i < deviceCount; ++i) {
         IHS_HIDDeviceReportMessage *report = IHS_HIDReportHolderGetMessage(&deviceSnapshot[i]->reportHolder);
         if (report == NULL) {
             continue;
         }
-        IHS_ArrayListAppend(&session->hidManager->inputReports, &report);
+        deviceReports[reports.n_device_reports++] = report;
     }
 
     // Pack CHIDMessageFromRemote into a flat byte buffer while the holders are still
@@ -245,9 +243,8 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
     // before doing the expensive encrypt + send work.
     uint8_t *packed = NULL;
     size_t packedLen = 0;
-    if (session->hidManager->inputReports.size > 0) {
-        reports.n_device_reports = session->hidManager->inputReports.size;
-        reports.device_reports = (IHS_HIDDeviceReportMessage **) session->hidManager->inputReports.data;
+    if (reports.n_device_reports > 0) {
+        reports.device_reports = deviceReports;
         packedLen = chidmessage_from_remote__get_packed_size(&outMessage);
         packed = malloc(packedLen);
         if (packed != NULL) {
@@ -264,6 +261,7 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
         IHS_MutexUnlock(deviceSnapshot[i]->lock);
     }
     free(deviceSnapshot);
+    free(deviceReports);
 
     bool ret = false;
     if (packed != NULL) {
@@ -507,7 +505,10 @@ static void HandleDeviceStartInputReports(IHS_SessionChannel *channel, IHS_HIDMa
         return;
     }
 
+    // Other threads add reports, which go by it.
+    IHS_MutexLock(managed->lock);
     IHS_HIDReportHolderSetReportLength(&managed->reportHolder, cmd->length);
+    IHS_MutexUnlock(managed->lock);
     if (IHS_HIDDeviceStartInputReports(managed->device, cmd->length) == 0) {
         // Here we assume this managed has generated one full report, and send it right away.
         // This design may require change later...

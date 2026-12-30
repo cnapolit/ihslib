@@ -38,21 +38,20 @@ typedef struct IHS_HIDManagedDevice IHS_HIDManagedDevice;
 struct IHS_HIDManager {
     IHS_Session *session;
     /**
-     * Stores `IHS_HIDManagedDevice *` (not the struct). Each slot owns one managed device
-     * for the lifetime of the manager: once a device is closed its slot's `closed` flag
-     * flips true, but the slot stays in place so any concurrent holder of the pointer it
-     * returned from a Find* call sees stable memory. All reads/writes of this list are
-     * protected by `devicesLock`.
+     * Stores `IHS_HIDManagedDevice *` (not the struct). Each slot owns one managed device,
+     * and the `IHS_HIDDevice` in it, for the lifetime of the manager: once a device is closed
+     * its slot's `closed` flag flips true, but the slot stays in place so any concurrent
+     * holder of the pointer it returned from a Find* call sees stable memory. All
+     * reads/writes of this list are protected by `devicesLock`.
      */
     IHS_ArrayList devices;
     IHS_Mutex *devicesLock;
     IHS_ArrayList providers;
-    IHS_ArrayList inputReports;
     uint32_t lastDeviceId;
     /**
      * 125 Hz poll task that drains every device whose class implements `poll`, then calls
      * IHS_SessionHIDSendReport once if anything was added. Created lazily on the first
-     * IHS_HIDManagerAddProvider call; destroyed in IHS_HIDManagerDestroy.
+     * IHS_HIDManagerAddProvider call; stopped in IHS_HIDManagerStop.
      */
     IHS_TimerTask *pollTimer;
 };
@@ -64,9 +63,10 @@ struct IHS_HIDManagedDevice {
     IHS_HIDReportHolder reportHolder;
     IHS_Mutex *lock;
     /**
-     * Set true by IHS_HIDManagerRemoveClosedDevice. Find* skip closed slots; the slot
-     * (and this struct) live until IHS_HIDManagerDestroy reclaims them — that keeps every
-     * IHS_HIDManagedDevice * stable for the lifetime of the manager.
+     * Set true by IHS_HIDManagerMarkDeviceClosed, with both `lock` and the manager's
+     * `devicesLock` held, so either is enough to read it. Find* skip closed slots; the slot
+     * (this struct and `device`) live until IHS_HIDManagerDestroy reclaims them — that keeps
+     * every IHS_HIDManagedDevice * stable for the lifetime of the manager.
      */
     bool closed;
 };
@@ -81,6 +81,15 @@ typedef int(*IHS_HIDDeviceComparator)(const void *value, const IHS_HIDDevice **d
 
 IHS_HIDManager *IHS_HIDManagerCreate();
 
+/**
+ * Stop polling and close every device. Before the session's channels are destroyed, as each device closed is told to
+ * the host.
+ */
+void IHS_HIDManagerStop(IHS_HIDManager *manager);
+
+/**
+ * Only once stopped.
+ */
 void IHS_HIDManagerDestroy(IHS_HIDManager *manager);
 
 void IHS_HIDManagerCloseAll(IHS_HIDManager *manager);
@@ -94,7 +103,10 @@ IHS_HIDManagedDevice *IHS_HIDManagerFindDevice(IHS_HIDManager *manager, IHS_HIDD
 
 bool IHS_HIDManagerNotifyDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDevice *managed);
 
-void IHS_HIDManagerRemoveClosedDevice(IHS_HIDManager *manager, IHS_HIDManagedDevice *managed);
+/**
+ * @return false if it was closed already
+ */
+bool IHS_HIDManagerMarkDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDevice *managed);
 
 void IHS_HIDManagerAddProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider);
 

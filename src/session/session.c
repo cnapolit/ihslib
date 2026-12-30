@@ -116,6 +116,7 @@ void IHS_SessionDestroy(IHS_Session *session) {
     for (int i = 0; i < session->numChannels; ++i) {
         IHS_SessionChannelDestroy(session->channels[i]);
     }
+    IHS_HIDManagerStop(session->hidManager);
     IHS_HIDManagerDestroy(session->hidManager);
     IHS_FrameStatsAggregatorDestroy(session->frameStats);
     IHS_TimerDestroy(session->timers);
@@ -186,9 +187,11 @@ bool IHS_SessionCancelRetransmission(IHS_Session *session, IHS_SessionChannelId 
 }
 
 void IHS_SessionHIDAddProvider(IHS_Session *session, IHS_HIDProvider *provider) {
+    IHS_TimerLock(session->timers);
     IHS_BaseLock(&session->base);
     IHS_HIDManagerAddProvider(session->hidManager, provider);
     IHS_BaseUnlock(&session->base);
+    IHS_TimerUnlock(session->timers);
 }
 
 const IHS_SessionInfo *IHS_SessionGetInfo(const IHS_Session *session) {

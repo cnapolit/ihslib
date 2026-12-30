@@ -26,7 +26,40 @@
 #include <string.h>
 #include "hid/report.h"
 
+/**
+ * Reports pile up while none are sent. Growing for the next one moves those before it, and the message pointed at where
+ * they had been.
+ */
+static void TestManyReports(size_t reportLength) {
+    IHS_HIDReportHolder holder;
+    IHS_HIDReportHolderInit(&holder, 3);
+    IHS_HIDReportHolderSetReportLength(&holder, reportLength);
+    uint8_t states[41][48] = {{0}};
+    IHS_HIDReportHolderAddFull(&holder, states[0], 48);
+    for (int i = 1; i <= 40; ++i) {
+        // Every byte changes: the longest a delta gets.
+        memset(states[i], i, 48);
+        IHS_HIDReportHolderAddDelta(&holder, states[i - 1], states[i], 48);
+    }
+    IHS_HIDDeviceReportMessage *report = IHS_HIDReportHolderGetMessage(&holder);
+    assert(report->n_reports == 41);
+    assert(report->reports[0]->full_report.len == 48);
+    assert(memcmp(report->reports[0]->full_report.data, states[0], 48) == 0);
+    const size_t bitmap = (reportLength + 7) / 8;
+    for (int i = 1; i <= 40; ++i) {
+        assert(report->reports[i]->delta_report.len == bitmap + 48);
+        assert(memcmp(report->reports[i]->delta_report.data + bitmap, states[i], 48) == 0);
+    }
+    IHS_HIDReportHolderResetMessage(&holder);
+    assert(IHS_HIDReportHolderGetMessage(&holder) == NULL);
+    IHS_HIDReportHolderDeinit(&holder);
+}
+
 int main() {
+    TestManyReports(65);
+    // As long as the state itself, which leaves less room than the bitmap and every byte take.
+    TestManyReports(48);
+
     // Nothing is pressed
     uint8_t a[48] = {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
