@@ -48,11 +48,18 @@ static void AuthorizationRequestCleanup(void *data);
 static void AuthorizationConfigureTicket(IHS_Client *client, IHS_AuthorizationState *state,
                                          CMsgRemoteDeviceAuthorizationRequest__CKeyEscrowTicket *ticket);
 
-static void AuthorizationKeyExchange(IHS_Client *client, IHS_AuthorizationState *state,
-                                     const CMsgRemoteDeviceAuthorizationResponse *resp);
+static void AuthorizationRequestStop(IHS_Client *client, uint32_t requestId);
+
+static bool AuthorizationKeyExchangeComplete(IHS_Client *client, IHS_AuthorizationState *state,
+                                             const CMsgRemoteDeviceAuthorizationResponse *resp, uint8_t *secretKey);
+
+static void AuthorizationKeyExchangeFinish(IHS_Client *client, const IHS_HostInfo *host,
+                                           const CMsgRemoteDeviceAuthorizationResponse *resp, const uint8_t *secretKey);
 
 bool IHS_ClientAuthorizationRequest(IHS_Client *client, const IHS_HostInfo *host, const char *pin) {
+    IHS_TimerLock(client->timers);
     if (client->taskHandles.authorization) {
+        IHS_TimerUnlock(client->timers);
         return false;
     }
     IHS_AuthorizationState *state = calloc(1, sizeof(IHS_AuthorizationState));
@@ -64,26 +71,29 @@ bool IHS_ClientAuthorizationRequest(IHS_Client *client, const IHS_HostInfo *host
     if (!IHS_AuthorizationKeyExchangeInit(&state->keyExchange, state->pin)) {
         IHS_AuthorizationKeyExchangeClear(&state->keyExchange);
         free(state);
+        IHS_TimerUnlock(client->timers);
         return false;
     }
-    IHS_BaseLock(&client->base);
     client->taskHandles.authorization = IHS_TimerTaskStart(client->timers, AuthorizationRequestTimer,
                                                            AuthorizationRequestCleanup, 0, state);
-    IHS_BaseUnlock(&client->base);
+    IHS_TimerUnlock(client->timers);
     return true;
 }
 
 bool IHS_ClientAuthorizationCancel(IHS_Client *client) {
-    if (!client->taskHandles.authorization) {
+    IHS_TimerLock(client->timers);
+    IHS_TimerTask *task = client->taskHandles.authorization;
+    if (!task) {
+        IHS_TimerUnlock(client->timers);
         return false;
     }
-    IHS_TimerTask *task = client->taskHandles.authorization;
     IHS_AuthorizationState *state = IHS_TimerTaskGetContext(task);
 
     CMsgRemoteDeviceAuthorizationCancelRequest request = CMSG_REMOTE_DEVICE_AUTHORIZATION_CANCEL_REQUEST__INIT;
     IHS_SocketAddress address = state->host.address;
 
     IHS_TimerTaskStop(task);
+    IHS_TimerUnlock(client->timers);
 
     IHS_ClientSend(client, address, k_ERemoteDeviceAuthorizationCancelRequest, (ProtobufCMessage *) &request);
     return true;
@@ -92,47 +102,58 @@ bool IHS_ClientAuthorizationCancel(IHS_Client *client) {
 void IHS_ClientAuthorizationCallback(IHS_Client *client, const IHS_SocketAddress *address,
                                      CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
     IHS_UNUSED(address);
-    IHS_TimerTask *task = client->taskHandles.authorization;
-    if (!task) return;
     if (header->msg_type != k_ERemoteDeviceAuthorizationResponse) {
         return;
     }
-    IHS_AuthorizationState *state = IHS_TimerTaskGetContext(task);
     CMsgRemoteDeviceAuthorizationResponse *resp = (CMsgRemoteDeviceAuthorizationResponse *) message;
     if (resp == NULL) return;
+    IHS_TimerLock(client->timers);
+    IHS_TimerTask *task = client->taskHandles.authorization;
+    if (!task) {
+        IHS_TimerUnlock(client->timers);
+        return;
+    }
+    IHS_AuthorizationState *state = IHS_TimerTaskGetContext(task);
+    // The request may end once this is unlocked, and its state with it.
+    const IHS_HostInfo host = state->host;
+    const uint32_t requestId = state->requestId;
+    uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE];
+    const bool exchanged = resp->has_auth_key && AuthorizationKeyExchangeComplete(client, state, resp, secretKey);
+    IHS_TimerUnlock(client->timers);
     if (resp->has_auth_key) {
         // Like the official client, a response carrying the host's half of the key exchange is handled as such,
         // whatever its result says.
-        AuthorizationKeyExchange(client, state, resp);
-        IHS_TimerTaskStop(task);
+        AuthorizationKeyExchangeFinish(client, &host, resp, exchanged ? secretKey : NULL);
+        memset(secretKey, 0, sizeof(secretKey));
+        AuthorizationRequestStop(client, requestId);
         return;
     }
     switch (resp->result) {
         case k_ERemoteDeviceAuthorizationInProgress:
             if (client->callbacks.authorization && client->callbacks.authorization->progress) {
-                client->callbacks.authorization->progress(client, &state->host, client->callbackContexts.authorization);
+                client->callbacks.authorization->progress(client, &host, client->callbackContexts.authorization);
             }
             return;
         case k_ERemoteDeviceAuthorizationSuccess: {
             /* Steam Link devices confirm a successful pairing */
             CMsgRemoteDeviceAuthorizationConfirmed confirmed = CMSG_REMOTE_DEVICE_AUTHORIZATION_CONFIRMED__INIT;
             confirmed.result = k_ERemoteDeviceAuthorizationSuccess;
-            IHS_ClientSend(client, state->host.address, k_ERemoteDeviceAuthorizationConfirmed,
+            IHS_ClientSend(client, host.address, k_ERemoteDeviceAuthorizationConfirmed,
                            (ProtobufCMessage *) &confirmed);
             if (client->callbacks.authorization && client->callbacks.authorization->success) {
-                client->callbacks.authorization->success(client, &state->host, resp->steamid,
+                client->callbacks.authorization->success(client, &host, resp->steamid,
                                                          client->callbackContexts.authorization);
             }
             break;
         }
         default:
             if (client->callbacks.authorization && client->callbacks.authorization->failed) {
-                client->callbacks.authorization->failed(client, &state->host, (IHS_AuthorizationResult) resp->result,
+                client->callbacks.authorization->failed(client, &host, (IHS_AuthorizationResult) resp->result,
                                                         client->callbackContexts.authorization);
             }
             break;
     }
-    IHS_TimerTaskStop(task);
+    AuthorizationRequestStop(client, requestId);
 }
 
 
@@ -224,33 +245,38 @@ static void AuthorizationConfigureTicket(IHS_Client *client, IHS_AuthorizationSt
     ticket->device_name = client->base.deviceName;
 }
 
-static void AuthorizationKeyExchange(IHS_Client *client, IHS_AuthorizationState *state,
-                                     const CMsgRemoteDeviceAuthorizationResponse *resp) {
-    uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE];
-    bool ok = resp->has_device_token &&
-              IHS_AuthorizationKeyExchangeComplete(&state->keyExchange, resp->auth_key.data, resp->auth_key.len,
-                                                   resp->device_token.data, resp->device_token.len,
-                                                   client->base.deviceId, secretKey);
+static bool AuthorizationKeyExchangeComplete(IHS_Client *client, IHS_AuthorizationState *state,
+                                             const CMsgRemoteDeviceAuthorizationResponse *resp, uint8_t *secretKey) {
+    return resp->has_device_token &&
+           IHS_AuthorizationKeyExchangeComplete(&state->keyExchange, resp->auth_key.data, resp->auth_key.len,
+                                                resp->device_token.data, resp->device_token.len,
+                                                client->base.deviceId, secretKey);
+}
 
+/**
+ * @param secretKey The key agreed on, or NULL if the exchange failed
+ */
+static void AuthorizationKeyExchangeFinish(IHS_Client *client, const IHS_HostInfo *host,
+                                           const CMsgRemoteDeviceAuthorizationResponse *resp, const uint8_t *secretKey) {
+    const bool ok = secretKey != NULL;
     CMsgRemoteDeviceAuthorizationConfirmed confirmed = CMSG_REMOTE_DEVICE_AUTHORIZATION_CONFIRMED__INIT;
     confirmed.result = ok ? k_ERemoteDeviceAuthorizationSuccess : k_ERemoteDeviceAuthorizationDenied;
-    IHS_ClientSend(client, state->host.address, k_ERemoteDeviceAuthorizationConfirmed,
+    IHS_ClientSend(client, host->address, k_ERemoteDeviceAuthorizationConfirmed,
                    (ProtobufCMessage *) &confirmed);
 
     if (!ok) {
         IHS_ClientLog(client, IHS_LogLevelWarn, "Client", "Key exchange with host %s failed (wrong PIN?)",
-                      state->host.hostname);
+                      host->hostname);
         if (client->callbacks.authorization && client->callbacks.authorization->failed) {
-            client->callbacks.authorization->failed(client, &state->host, IHS_AuthorizationDenied,
+            client->callbacks.authorization->failed(client, host, IHS_AuthorizationDenied,
                                                     client->callbackContexts.authorization);
         }
         return;
     }
 
     IHS_BaseSetSecretKey(&client->base, secretKey);
-    memset(secretKey, 0, sizeof(secretKey));
     if (client->callbacks.authorization && client->callbacks.authorization->success) {
-        client->callbacks.authorization->success(client, &state->host, resp->steamid,
+        client->callbacks.authorization->success(client, host, resp->steamid,
                                                  client->callbackContexts.authorization);
     }
 }
@@ -258,9 +284,21 @@ static void AuthorizationKeyExchange(IHS_Client *client, IHS_AuthorizationState 
 static void AuthorizationRequestCleanup(void *data) {
     IHS_AuthorizationState *state = data;
     IHS_Client *client = state->client;
-    IHS_BaseLock(&client->base);
+    IHS_TimerLock(client->timers);
     client->taskHandles.authorization = NULL;
-    IHS_BaseUnlock(&client->base);
+    IHS_TimerUnlock(client->timers);
     IHS_AuthorizationKeyExchangeClear(&state->keyExchange);
     free(data);
+}
+
+/**
+ * Stop the request, unless it ended meanwhile (another may have begun since).
+ */
+static void AuthorizationRequestStop(IHS_Client *client, uint32_t requestId) {
+    IHS_TimerLock(client->timers);
+    IHS_TimerTask *task = client->taskHandles.authorization;
+    if (task != NULL && ((IHS_AuthorizationState *) IHS_TimerTaskGetContext(task))->requestId == requestId) {
+        IHS_TimerTaskStop(task);
+    }
+    IHS_TimerUnlock(client->timers);
 }

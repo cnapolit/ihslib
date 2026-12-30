@@ -50,17 +50,38 @@ IHS_Timer *IHS_TimerCreate();
  */
 void IHS_TimerDestroy(IHS_Timer *timer);
 
+/**
+ * Hold off the timer's tasks: until it is unlocked, none of them runs or ends on the timer's thread.
+ *
+ * A task that ends, by itself or because it was stopped, is freed. So a handle to one that may end by itself is only
+ * safe to keep where its run or end function clears it, and to read, use or replace with this lock held.
+ *
+ * Tasks run with this lock held, and take other locks (IHS_BaseLock) from there: take it before those, never after.
+ * It is recursive, so a task may take it too.
+ */
+void IHS_TimerLock(IHS_Timer *timer);
+
+void IHS_TimerUnlock(IHS_Timer *timer);
+
 IHS_TimerTask *IHS_TimerTaskStart(IHS_Timer *timer, IHS_TimerRunFunction *run, IHS_TimerEndFunction *end,
                                   uint64_t timeout, void *context);
 
 /**
- * Ask a timer task to stop. It will be ended and freed in next timer loop.
+ * Ask a timer task to stop. It will be ended and freed in next timer loop, so don't use it after this.
+ * Its run function is not called again once this returns, unless this is called from that function.
  * @param task Timer task to stop
  */
 void IHS_TimerTaskStop(IHS_TimerTask *task);
 
 /**
- * Stop and free the timer task immediately.
+ * Free the timer task without calling its end function, which is then left to the caller. Not from another task: it may
+ * be the one the timer's thread goes to next.
+ * @param task Timer task to remove
+ */
+void IHS_TimerTaskRemove(IHS_TimerTask *task);
+
+/**
+ * Stop and free the timer task immediately. Not from another task: it may be the one the timer's thread goes to next.
  * @param task Timer task to stop
  */
 void IHS_TimerTaskStopImmediate(IHS_TimerTask *task);

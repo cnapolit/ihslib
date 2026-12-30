@@ -21,5 +21,6 @@ ihs_add_test(queue test_queue.c)
 ihs_add_test(enumeration test_enumeration.c)
 ihs_add_test(crypto test_crypto.c)
 
+add_subdirectory(client)
 add_subdirectory(hid)
 add_subdirectory(session)

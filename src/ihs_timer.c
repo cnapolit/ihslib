@@ -116,6 +116,16 @@ void IHS_TimerDestroy(IHS_Timer *timer) {
     IHS_MutexUnlock(state.lock);
 }
 
+void IHS_TimerLock(IHS_Timer *timer) {
+    assert(timer != NULL);
+    IHS_MutexLock(timer->mutex);
+}
+
+void IHS_TimerUnlock(IHS_Timer *timer) {
+    assert(timer != NULL);
+    IHS_MutexUnlock(timer->mutex);
+}
+
 IHS_TimerTask *IHS_TimerTaskStart(IHS_Timer *timer, IHS_TimerRunFunction *run, IHS_TimerEndFunction *end,
                                   uint64_t timeout, void *context) {
     assert(timer != NULL);
@@ -141,6 +151,17 @@ void IHS_TimerTaskStop(IHS_TimerTask *task) {
     assert(timer != NULL);
     IHS_MutexLock(timer->mutex);
     task->nextExecution = 0;
+    IHS_MutexUnlock(timer->mutex);
+}
+
+void IHS_TimerTaskRemove(IHS_TimerTask *task) {
+    assert(task != NULL);
+    IHS_Timer *timer = task->timer;
+    assert(timer != NULL);
+    IHS_MutexLock(timer->mutex);
+    IHS_QueueItem *removed = IHS_QueuePollBy(timer->tasks, ItemIdentical, task);
+    assert(removed != NULL);
+    IHS_QueueItemFree(removed);
     IHS_MutexUnlock(timer->mutex);
 }
 

@@ -41,8 +41,12 @@ static uint64_t StreamingRequestTimer(int runCount, void *context);
 
 static void StreamingRequestCleanup(void *context);
 
+static void StreamingRequestStop(IHS_Client *client, uint32_t requestId);
+
 bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, const IHS_StreamingRequest *request) {
+    IHS_TimerLock(client->timers);
     if (client->taskHandles.streaming) {
+        IHS_TimerUnlock(client->timers);
         return false;
     }
     IHS_ClientLog(client, IHS_LogLevelInfo, "Client", "Begin sending streaming request to host %s", host->hostname);
@@ -53,25 +57,32 @@ bool IHS_ClientStreamingRequest(IHS_Client *client, const IHS_HostInfo *host, co
     state->requestId = IHS_CryptoRandomUInt32();
     state->lastMsgType = k_ERemoteClientBroadcastMsgDiscovery;
     state->lastMsgTime = IHS_TimerNow();
-    IHS_BaseLock(&client->base);
     client->taskHandles.streaming = IHS_TimerTaskStart(client->timers, StreamingRequestTimer, StreamingRequestCleanup,
                                                        0, state);
-    IHS_BaseUnlock(&client->base);
+    IHS_TimerUnlock(client->timers);
     return true;
 }
 
 void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *address,
                                  CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
     IHS_UNUSED(address);
+    IHS_TimerLock(client->timers);
     IHS_TimerTask *timer = client->taskHandles.streaming;
-    if (!timer) return;
+    if (!timer) {
+        IHS_TimerUnlock(client->timers);
+        return;
+    }
     IHS_StreamingState *state = IHS_TimerTaskGetContext(timer);
     state->lastMsgType = header->msg_type;
     state->lastMsgTime = IHS_TimerNow();
+    // The request may end once this is unlocked, and its state with it.
+    const IHS_HostInfo host = state->host;
+    const uint32_t requestId = state->requestId;
+    IHS_TimerUnlock(client->timers);
     switch (header->msg_type) {
         case k_ERemoteDeviceProofRequest: {
             CMsgRemoteDeviceProofRequest *request = (CMsgRemoteDeviceProofRequest *) message;
-            if (request->request_id != state->requestId) return;
+            if (request->request_id != requestId) return;
             CMsgRemoteDeviceProofResponse response = CMSG_REMOTE_DEVICE_PROOF_RESPONSE__INIT;
             response.has_request_id = true;
             response.request_id = request->request_id;
@@ -90,28 +101,28 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
                 // log trail for a real crypto regression.
                 IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
                               "Proof challenge encrypt failed for host %s: %d",
-                              state->host.hostname, encryptRet);
+                              host.hostname, encryptRet);
                 break;
             }
 
-            IHS_ClientSend(client, state->host.address, k_ERemoteDeviceProofResponse,
+            IHS_ClientSend(client, host.address, k_ERemoteDeviceProofResponse,
                            (ProtobufCMessage *) &response);
             break;
         }
         case k_ERemoteDeviceStreamingResponse: {
             CMsgRemoteDeviceStreamingResponse *response = (CMsgRemoteDeviceStreamingResponse *) message;
-            if (response->request_id != state->requestId) return;
+            if (response->request_id != requestId) return;
             switch (response->result) {
                 case k_ERemoteDeviceStreamingInProgress:
                     IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Streaming request in progress: host %s",
-                                  state->host.hostname);
+                                  host.hostname);
                     if (client->callbacks.streaming && client->callbacks.streaming->progress) {
-                        client->callbacks.streaming->progress(client, &state->host, client->callbackContexts.streaming);
+                        client->callbacks.streaming->progress(client, &host, client->callbackContexts.streaming);
                     }
                     return;
                 case k_ERemoteDeviceStreamingSuccess:
                     IHS_ClientLog(client, IHS_LogLevelDebug, "Client", "Streaming request succeeded: host %s",
-                                  state->host.hostname);
+                                  host.hostname);
                     if (client->callbacks.streaming && client->callbacks.streaming->success) {
                         ProtobufCBinaryData enc = response->encrypted_session_key;
                         uint8_t key[128];
@@ -125,25 +136,25 @@ void IHS_ClientStreamingCallback(IHS_Client *client, const IHS_SocketAddress *ad
                             // cryptic error far from the actual cause.
                             IHS_ClientLog(client, IHS_LogLevelWarn, "Client",
                                           "Session key decrypt failed for host %s: %d",
-                                          state->host.hostname, decryptRet);
+                                          host.hostname, decryptRet);
                         } else {
-                            IHS_SocketAddress streamingAddress = {state->host.address.ip, response->port};
-                            client->callbacks.streaming->success(client, &state->host, &streamingAddress, key, keyLen,
+                            IHS_SocketAddress streamingAddress = {host.address.ip, response->port};
+                            client->callbacks.streaming->success(client, &host, &streamingAddress, key, keyLen,
                                                                  client->callbackContexts.streaming);
                         }
                     }
                     break;
                 default:
                     IHS_ClientLog(client, IHS_LogLevelWarn, "Client", "Streaming request failed: host %s",
-                                  state->host.hostname);
+                                  host.hostname);
                     if (client->callbacks.streaming && client->callbacks.streaming->failed) {
                         IHS_StreamingResult result = (IHS_StreamingResult) response->result;
-                        client->callbacks.streaming->failed(client, &state->host, result,
+                        client->callbacks.streaming->failed(client, &host, result,
                                                             client->callbackContexts.streaming);
                     }
                     break;
             }
-            IHS_TimerTaskStop(timer);
+            StreamingRequestStop(client, requestId);
             break;
         }
         default:
@@ -225,8 +236,20 @@ static uint64_t StreamingRequestTimer(int runCount, void *context) {
 static void StreamingRequestCleanup(void *context) {
     IHS_StreamingState *state = context;
     IHS_Client *client = state->client;
-    IHS_BaseLock(&client->base);
+    IHS_TimerLock(client->timers);
     client->taskHandles.streaming = NULL;
-    IHS_BaseUnlock(&client->base);
+    IHS_TimerUnlock(client->timers);
     free(context);
+}
+
+/**
+ * Stop the request, unless it ended meanwhile (another may have begun since).
+ */
+static void StreamingRequestStop(IHS_Client *client, uint32_t requestId) {
+    IHS_TimerLock(client->timers);
+    IHS_TimerTask *timer = client->taskHandles.streaming;
+    if (timer != NULL && ((IHS_StreamingState *) IHS_TimerTaskGetContext(timer))->requestId == requestId) {
+        IHS_TimerTaskStop(timer);
+    }
+    IHS_TimerUnlock(client->timers);
 }

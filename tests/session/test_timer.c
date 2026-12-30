@@ -70,8 +70,9 @@ int main(int argc, char *argv[]) {
     IHS_TimerTaskStart(timer2, task_run, NULL, 0, &timer2_ctx2);
 
     sleep(1);
-    IHS_TimerTaskStop(timer1_task1);
     assert(IHS_TimerTaskGetContext(timer1_task1) == &timer1_ctx1);
+    // Not after this: the timer's thread frees the task as it ends it.
+    IHS_TimerTaskStop(timer1_task1);
     sleep(1);
 
     // Regression: IHS_TimerTaskStopImmediate previously passed `timer` instead of `task`
