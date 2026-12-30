@@ -130,6 +130,24 @@ IHS_HIDDeviceReportMessage *IHS_HIDReportHolderGetMessage(IHS_HIDReportHolder *h
     return &holder->report;
 }
 
+void IHS_HIDReportHolderKeepLatest(IHS_HIDReportHolder *holder) {
+    if (holder->reportItems.size == 0) {
+        return;
+    }
+    IHS_BufferClear(&holder->dataBuffer, false);
+    IHS_ArrayListClear(&holder->reportItems);
+    IHS_ArrayListClear(&holder->reportPointers);
+    if (holder->reportLength < holder->pendingCurrentLen) {
+        // The host has yet to ask for reports, and gets a full one as it does.
+        return;
+    }
+    IHS_BufferAppendMem(&holder->dataBuffer, holder->pendingCurrent, holder->pendingCurrentLen);
+    CHIDDeviceInputReport *item = IHS_ArrayListAppend(&holder->reportItems, NULL);
+    chiddevice_input_report__init(item);
+    item->has_full_report = true;
+    item->full_report.len = holder->pendingCurrentLen;
+}
+
 void IHS_HIDReportHolderResetMessage(IHS_HIDReportHolder *holder) {
     holder->report.n_reports = 0;
     IHS_BufferClear(&holder->dataBuffer, false);

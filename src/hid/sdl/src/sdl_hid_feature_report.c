@@ -81,15 +81,26 @@ bool IsHIDAPIDevice(const SDL_JoystickGUID *guid);
 
 EControllerType InferControllerType(const SDL_JoystickGUID *guid);
 
+static int GetFeatureReport(IHS_HIDDeviceSDL *sdl, SDL_GameController *controller, const uint8_t *reportNumber,
+                            IHS_Buffer *dest, size_t length);
+
 int IHS_HIDDeviceSDLGetFeatureReport(IHS_HIDDevice *device, const uint8_t *reportNumber, size_t reportNumberLen,
                                      IHS_Buffer *dest, size_t length) {
     if (reportNumberLen < 1) return -1;
     IHS_HIDDeviceSDL *sdl = (IHS_HIDDeviceSDL *) device;
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    int result = controller != NULL ? GetFeatureReport(sdl, controller, reportNumber, dest, length) : -1;
+    IHS_HIDDeviceSDLUnlockController(sdl);
+    return result;
+}
+
+static int GetFeatureReport(IHS_HIDDeviceSDL *sdl, SDL_GameController *controller, const uint8_t *reportNumber,
+                            IHS_Buffer *dest, size_t length) {
     switch (reportNumber[0]) {
         case GetFeatureReportGetSerial: {
             IHS_BufferWriteMem(dest, 0, reportNumber, 1);
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 14)
-            const char *serial = SDL_GameControllerGetSerial(sdl->controller);
+            const char *serial = SDL_GameControllerGetSerial(controller);
             if (serial == NULL) serial = "";
             IHS_BufferWriteMem(dest, 1, (const uint8_t *) serial, strlen(serial) + 1);
 #else
@@ -101,7 +112,7 @@ int IHS_HIDDeviceSDLGetFeatureReport(IHS_HIDDevice *device, const uint8_t *repor
         case GetFeatureReportGetPowerLevel: {
             IHS_BufferWriteMem(dest, 0, reportNumber, 1);
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 4)
-            SDL_Joystick *joystick = SDL_GameControllerGetJoystick(sdl->controller);
+            SDL_Joystick *joystick = SDL_GameControllerGetJoystick(controller);
             uint8_t level = SDL_JoystickCurrentPowerLevel(joystick);
             IHS_BufferWriteMem(dest, 1, &level, 1);
 #else
@@ -112,7 +123,7 @@ int IHS_HIDDeviceSDLGetFeatureReport(IHS_HIDDevice *device, const uint8_t *repor
         }
         case GetFeatureReportGetCaps: {
             int playerIndex = -1;
-            SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(sdl->controller));
+            SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(controller));
 
             bool xinput = IsXinputDevice(&guid);
             // Initialize so the xinput-true branch doesn't leak uninitialized stack
@@ -120,12 +131,12 @@ int IHS_HIDDeviceSDLGetFeatureReport(IHS_HIDDevice *device, const uint8_t *repor
             EControllerType controllerType = k_ControllerTypeUnknown;
             if (!xinput) {
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
-                playerIndex = SDL_GameControllerGetPlayerIndex(sdl->controller);
+                playerIndex = SDL_GameControllerGetPlayerIndex(controller);
 #else
                 playerIndex = sdl->playerIndex;
 #endif
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 12)
-                switch (SDL_GameControllerGetType(sdl->controller)) {
+                switch (SDL_GameControllerGetType(controller)) {
                     case SDL_CONTROLLER_TYPE_XBOX360:
                         controllerType = k_ControllerTypeXBox360Controller;
                         break;

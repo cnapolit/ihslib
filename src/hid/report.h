@@ -95,4 +95,10 @@ void IHS_HIDReportHolderAddDelta(IHS_HIDReportHolder *holder, const uint8_t *pre
  */
 IHS_HIDDeviceReportMessage *IHS_HIDReportHolderGetMessage(IHS_HIDReportHolder *holder);
 
+/**
+ * Of what waits to be sent, keep only the state it ends in, as a full report: for while the host takes no input, when
+ * reports would pile up. A full one, as the deltas dropped are what one kept would build on.
+ */
+void IHS_HIDReportHolderKeepLatest(IHS_HIDReportHolder *holder);
+
 void IHS_HIDReportHolderResetMessage(IHS_HIDReportHolder *holder);

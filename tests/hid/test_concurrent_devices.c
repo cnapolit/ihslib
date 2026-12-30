@@ -199,6 +199,91 @@ static void TestCloseWhilePolled(void) {
     IHS_SessionHIDProviderDestroy(provider);
 }
 
+/** The host may stop taking input, during which a pad goes on being used. */
+static void TestReportsWhileInputIsOff(void) {
+    IHS_Session *session = IHS_TestSessionCreate();
+    IHS_HIDProvider *provider = IHS_SessionHIDProviderCreate(&ProviderClass);
+    IHS_SessionHIDAddProvider(session, provider);
+    IHS_HIDManagedDevice *managed = IHS_HIDManagerOpenDevice(session->hidManager, "test://pad");
+    IHS_HIDReportHolder *holder = &managed->reportHolder;
+    IHS_HIDReportHolderSetReportLength(holder, 48);
+    session->state.streamingInput = false;
+    uint8_t previous[48] = {0}, current[48];
+    for (int i = 1; i <= 20000; ++i) {
+        memset(current, i, sizeof(current));
+        IHS_HIDDeviceLock(managed->device);
+        IHS_HIDDeviceReportAddDelta(managed->device, previous, current, sizeof(current));
+        IHS_HIDDeviceUnlock(managed->device);
+        memcpy(previous, current, sizeof(current));
+        assert(!IHS_SessionHIDSendReport(session));
+        assert(holder->reportItems.size == 1);
+        assert(holder->dataBuffer.size == sizeof(current));
+    }
+    assert(memcmp(IHS_HIDReportHolderGetMessage(holder)->reports[0]->full_report.data, current, sizeof(current)) == 0);
+    // Sent once it takes input again.
+    session->state.streamingInput = true;
+    IHS_SessionHIDSendReport(session);
+    assert(holder->reportItems.size == 0);
+    IHS_SessionDestroy(session);
+    IHS_SessionHIDProviderDestroy(provider);
+}
+
+typedef struct {
+    IHS_Session *session;
+    atomic_bool stop;
+} ProviderUser;
+
+static bool SlowProviderSupportsDevice(IHS_HIDProvider *provider, const char *path) {
+    (void) path;
+    usleep(100);
+    // Its session, which it has until it is removed.
+    assert(IHS_HIDProviderGetSession(provider) != NULL);
+    return false;
+}
+
+static const IHS_HIDProviderClass SlowProviderClass = {
+        .alloc = ProviderAlloc,
+        .free = ProviderFree,
+        .supportsDevice = SlowProviderSupportsDevice,
+        .openDevice = ProviderOpenDevice,
+        .enumerateDevices = ProviderEnumerate,
+};
+
+static void UseProvidersWorker(void *context) {
+    ProviderUser *user = context;
+    while (!atomic_load(&user->stop)) {
+        // As the host asks to open a device, and as a pad is connected.
+        assert(IHS_HIDManagerOpenDevice(user->session->hidManager, "none://x") == NULL);
+        IHS_SessionHIDNotifyDeviceChange(user->session);
+        usleep(50);
+    }
+}
+
+static void ChangeProvidersWorker(void *context) {
+    ProviderUser *user = context;
+    for (int i = 0; i < 200; ++i) {
+        IHS_HIDProvider *provider = IHS_SessionHIDProviderCreate(&SlowProviderClass);
+        IHS_SessionHIDAddProvider(user->session, provider);
+        usleep(i % 5 * 50);
+        IHS_HIDManagerRemoveProvider(user->session->hidManager, provider);
+        IHS_SessionHIDProviderDestroy(provider);
+    }
+}
+
+/** Providers come and go, on two threads, while two others go through them. */
+static void TestProvidersChangeWhileUsed(void) {
+    IHS_Session *session = IHS_TestSessionCreate();
+    ProviderUser user = {.session = session};
+    atomic_init(&user.stop, false);
+    IHS_Thread *users[2], *changers[2];
+    for (int i = 0; i < 2; ++i) users[i] = IHS_ThreadCreate(UseProvidersWorker, "ihs-use", &user);
+    for (int i = 0; i < 2; ++i) changers[i] = IHS_ThreadCreate(ChangeProvidersWorker, "ihs-change", &user);
+    for (int i = 0; i < 2; ++i) IHS_ThreadJoin(changers[i]);
+    atomic_store(&user.stop, true);
+    for (int i = 0; i < 2; ++i) IHS_ThreadJoin(users[i]);
+    IHS_SessionDestroy(session);
+}
+
 static void FindWorker(void *context) {
     SharedState *state = context;
     // Span the same ID range the producer is allocating into. Find returns the slot if
@@ -256,6 +341,8 @@ int main() {
     IHS_SessionDestroy(session);
 
     TestCloseWhilePolled();
+    TestReportsWhileInputIsOff();
+    TestProvidersChangeWhileUsed();
     IHS_Quit();
     return 0;
 }

@@ -46,7 +46,15 @@ struct IHS_HIDManager {
      */
     IHS_ArrayList devices;
     IHS_Mutex *devicesLock;
+    /**
+     * Read through IHS_HIDManagerAcquireProviders, and changed with `providersLock` held. A provider's callbacks run
+     * without it, as they may block, or take locks held by those who call into the session.
+     */
     IHS_ArrayList providers;
+    IHS_Mutex *providersLock;
+    /** How many hold the list now. Once none do, `providersReleased` is signalled. */
+    int providersInUse;
+    IHS_Cond *providersReleased;
     uint32_t lastDeviceId;
     /**
      * 125 Hz poll task that drains every device whose class implements `poll`, then calls
@@ -110,7 +118,20 @@ bool IHS_HIDManagerMarkDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDevic
 
 void IHS_HIDManagerAddProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider);
 
+/**
+ * Waits for the provider's callbacks under way on other threads, after which it may be destroyed. Not to be called from
+ * one of its callbacks.
+ */
 void IHS_HIDManagerRemoveProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider);
+
+/**
+ * The providers, none of which is removed until they are given back with IHS_HIDManagerReleaseProviders.
+ *
+ * @return NULL when there are none, to be given back all the same
+ */
+IHS_HIDProvider **IHS_HIDManagerAcquireProviders(IHS_HIDManager *manager, size_t *count);
+
+void IHS_HIDManagerReleaseProviders(IHS_HIDManager *manager, IHS_HIDProvider **providers);
 
 /**
  * Walk the device list under `devicesLock` and copy every still-open managed device

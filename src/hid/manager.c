@@ -41,6 +41,8 @@ IHS_HIDManager *IHS_HIDManagerCreate() {
     IHS_ArrayListInit(&manager->providers, sizeof(IHS_HIDProvider *));
     IHS_ArrayListInit(&manager->devices, sizeof(IHS_HIDManagedDevice *));
     manager->devicesLock = IHS_MutexCreate();
+    manager->providersLock = IHS_MutexCreate();
+    manager->providersReleased = IHS_CondCreate();
     return manager;
 }
 
@@ -73,6 +75,8 @@ void IHS_HIDManagerDestroy(IHS_HIDManager *manager) {
     IHS_ArrayListDeinit(&manager->devices);
     IHS_ArrayListDeinit(&manager->providers);
     IHS_MutexDestroy(manager->devicesLock);
+    IHS_CondDestroy(manager->providersReleased);
+    IHS_MutexDestroy(manager->providersLock);
     free(manager);
 }
 
@@ -93,12 +97,14 @@ IHS_HIDManagedDevice *IHS_HIDManagerOpenDevice(IHS_HIDManager *manager, const ch
     // Provider open callbacks can block on OS calls, so they run without devicesLock held;
     // only the list append at the end is locked.
     IHS_HIDDevice *device = NULL;
-    for (size_t i = 0, j = manager->providers.size; i < j; ++i) {
-        IHS_HIDProvider *provider = *((IHS_HIDProvider **) IHS_ArrayListGet(&manager->providers, i));
-        if (!IHS_HIDProviderSupportsDevice(provider, path)) continue;
-        device = IHS_HIDProviderOpenDevice(provider, path);
+    size_t providerCount;
+    IHS_HIDProvider **providers = IHS_HIDManagerAcquireProviders(manager, &providerCount);
+    for (size_t i = 0; i < providerCount; ++i) {
+        if (!IHS_HIDProviderSupportsDevice(providers[i], path)) continue;
+        device = IHS_HIDProviderOpenDevice(providers[i], path);
         if (device != NULL) break;
     }
+    IHS_HIDManagerReleaseProviders(manager, providers);
     if (device == NULL) return NULL;
     IHS_HIDManagedDevice *managed = calloc(1, sizeof(IHS_HIDManagedDevice));
     managed->manager = manager;
@@ -194,7 +200,9 @@ bool IHS_HIDManagerMarkDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDevic
 
 void IHS_HIDManagerAddProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider) {
     provider->manager = manager;
+    IHS_MutexLock(manager->providersLock);
     IHS_ArrayListAppend(&manager->providers, &provider);
+    IHS_MutexUnlock(manager->providersLock);
     if (manager->pollTimer == NULL && manager->session != NULL) {
         // Lazy-start the periodic poll task on the first provider so sessions that never
         // use HID pay no wakeup cost.
@@ -204,9 +212,38 @@ void IHS_HIDManagerAddProvider(IHS_HIDManager *manager, IHS_HIDProvider *provide
 }
 
 void IHS_HIDManagerRemoveProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider) {
+    IHS_MutexLock(manager->providersLock);
     bool removed = IHS_ArrayListRemoveFirst(&manager->providers, &provider);
+    while (manager->providersInUse > 0) {
+        IHS_CondWait(manager->providersReleased, manager->providersLock);
+    }
+    // One signal wakes one thread, and another may be removing a provider as well.
+    IHS_CondSignal(manager->providersReleased);
+    IHS_MutexUnlock(manager->providersLock);
     provider->manager = NULL;
     assert(removed);
+}
+
+IHS_HIDProvider **IHS_HIDManagerAcquireProviders(IHS_HIDManager *manager, size_t *count) {
+    IHS_MutexLock(manager->providersLock);
+    size_t n = manager->providers.size;
+    IHS_HIDProvider **out = n > 0 ? calloc(n, sizeof(IHS_HIDProvider *)) : NULL;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = *((IHS_HIDProvider **) IHS_ArrayListGet(&manager->providers, i));
+    }
+    manager->providersInUse++;
+    IHS_MutexUnlock(manager->providersLock);
+    *count = n;
+    return out;
+}
+
+void IHS_HIDManagerReleaseProviders(IHS_HIDManager *manager, IHS_HIDProvider **providers) {
+    IHS_MutexLock(manager->providersLock);
+    if (--manager->providersInUse == 0) {
+        IHS_CondSignal(manager->providersReleased);
+    }
+    IHS_MutexUnlock(manager->providersLock);
+    free(providers);
 }
 
 // Mirrors CHIDDeviceReportThread::Run (0x20c8d0) → RunHIDDeviceReportThread (0x21d4c8):
@@ -219,10 +256,8 @@ void IHS_HIDManagerRemoveProvider(IHS_HIDManager *manager, IHS_HIDProvider *prov
 static uint64_t HIDPollTick(int runCount, void *context) {
     (void) runCount;
     IHS_HIDManager *manager = context;
-    // If input streaming is disabled, skip the device drain entirely. Otherwise the holders
-    // would accumulate raw reports that IHS_SessionHIDSendReport refuses to flush, growing
-    // the per-device dataBuffer without bound. The timer keeps ticking so we resume
-    // immediately when the server flips streamingInput back on.
+    // If input streaming is disabled, skip the device drain entirely: nothing would be sent. The
+    // timer keeps ticking so we resume immediately when the server flips streamingInput back on.
     if (!IHS_SessionInputEnabled(manager->session)) {
         return HID_POLL_INTERVAL_MS;
     }

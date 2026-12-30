@@ -75,6 +75,8 @@ static void SendRequestResponse(IHS_SessionChannel *channel, CHIDMessageFromRemo
 
 static void SendRequestCodeResponse(IHS_SessionChannel *channel, uint32_t requestId, int result);
 
+static void KeepLatestReports(IHS_HIDManager *manager);
+
 void IHS_SessionChannelControlOnHIDMsg(IHS_SessionChannel *channel, const CHIDMessageToRemote *message) {
     IHS_HIDManager *manager = channel->session->hidManager;
     switch (message->command_case) {
@@ -162,11 +164,13 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
     CHIDDeviceInfo *allDevices = NULL, **allDevicePointers = NULL;
     int numAllDevices = 0;
 
+    size_t providerCount;
+    IHS_HIDProvider **providers = IHS_HIDManagerAcquireProviders(manager, &providerCount);
     IHS_SessionLog(session, IHS_LogLevelDebug, "HID", "Start enumerate device. Number of providers: %u",
-                   manager->providers.size);
+                   (unsigned) providerCount);
 
-    for (int pi = 0, ps = (int) manager->providers.size; pi < ps; pi++) {
-        IHS_HIDProvider *provider = *((IHS_HIDProvider **) IHS_ArrayListGet(&manager->providers, pi));
+    for (size_t pi = 0; pi < providerCount; pi++) {
+        IHS_HIDProvider *provider = providers[pi];
         IHS_Enumeration *e = IHS_HIDProviderEnumerateDevices(provider);
         size_t numDevices = IHS_EnumerationCount(e);
         if (numDevices != 0) {
@@ -182,6 +186,7 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
         }
         IHS_EnumerationFree(e);
     }
+    IHS_HIDManagerReleaseProviders(manager, providers);
 
     allDevicePointers = calloc(numAllDevices, sizeof(CHIDDeviceInfo *));
     for (int di = 0; di < numAllDevices; di++) {
@@ -208,10 +213,12 @@ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session) {
 }
 
 bool IHS_SessionHIDSendReport(IHS_Session *session) {
-    // Short-circuit before the per-device lock storm if input streaming is disabled.
-    // The polling task still calls device->poll() so device state stays current; only
-    // the wire send is suppressed (matches Steam's BStreamingInput gating behavior).
-    if (!IHS_SessionInputEnabled(session)) return false;
+    if (!IHS_SessionInputEnabled(session)) {
+        // Only the wire send is suppressed (matches Steam's BStreamingInput gating behavior): events still add reports,
+        // of which each device keeps the state it is in, for when the host takes input again.
+        KeepLatestReports(session->hidManager);
+        return false;
+    }
     CHIDMessageFromRemote outMessage = CHIDMESSAGE_FROM_REMOTE__INIT;
     outMessage.command_case = CHIDMESSAGE_FROM_REMOTE__COMMAND_REPORTS;
     CHIDMessageFromRemote__DeviceInputReports reports = CHIDMESSAGE_FROM_REMOTE__DEVICE_INPUT_REPORTS__INIT;
@@ -278,6 +285,17 @@ bool IHS_SessionHIDSendReport(IHS_Session *session) {
         free(packed);
     }
     return ret;
+}
+
+static void KeepLatestReports(IHS_HIDManager *manager) {
+    size_t count;
+    IHS_HIDManagedDevice **snapshot = IHS_HIDManagerSnapshotOpenDevices(manager, &count);
+    for (size_t i = 0; i < count; ++i) {
+        IHS_MutexLock(snapshot[i]->lock);
+        IHS_HIDReportHolderKeepLatest(&snapshot[i]->reportHolder);
+        IHS_MutexUnlock(snapshot[i]->lock);
+    }
+    free(snapshot);
 }
 
 static void HandleDeviceOpen(IHS_SessionChannel *channel, IHS_HIDManager *manager,

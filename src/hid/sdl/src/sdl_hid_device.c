@@ -102,6 +102,24 @@ bool IHS_HIDDeviceIsSDL(const IHS_HIDDevice *device) {
     return device->cls == &DeviceClass;
 }
 
+SDL_GameController *IHS_HIDDeviceSDLLockController(IHS_HIDDeviceSDL *device) {
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 7)
+    SDL_LockJoysticks();
+#else
+    IHS_HIDDeviceLock(&device->base);
+#endif
+    return device->controller;
+}
+
+void IHS_HIDDeviceSDLUnlockController(IHS_HIDDeviceSDL *device) {
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 7)
+    (void) device;
+    SDL_UnlockJoysticks();
+#else
+    IHS_HIDDeviceUnlock(&device->base);
+#endif
+}
+
 static IHS_HIDDevice *DeviceAlloc(const IHS_HIDDeviceClass *cls) {
     IHS_HIDDeviceSDL *device = calloc(1, sizeof(IHS_HIDDeviceSDL));
     device->base.cls = cls;
@@ -120,6 +138,7 @@ static void DeviceFree(IHS_HIDDevice *device) {
 
 static void DeviceClose(IHS_HIDDevice *device) {
     IHS_HIDDeviceSDL *deviceSdl = (IHS_HIDDeviceSDL *) device;
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(deviceSdl);
 #if !IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
     if (deviceSdl->haptic != NULL) {
         if (deviceSdl->hapticEffectId != -1) {
@@ -130,10 +149,12 @@ static void DeviceClose(IHS_HIDDevice *device) {
     }
 #endif
 
+    // One that isn't managed is its owner's to close, who may once this returns.
+    deviceSdl->controller = NULL;
     if (deviceSdl->controllerManaged) {
-        SDL_GameControllerClose(deviceSdl->controller);
-        deviceSdl->controller = NULL;
+        SDL_GameControllerClose(controller);
     }
+    IHS_HIDDeviceSDLUnlockController(deviceSdl);
 }
 
 static int DeviceRead(IHS_HIDDevice *device, IHS_Buffer *dest, size_t length, uint32_t timeoutMs) {
@@ -167,10 +188,12 @@ static int DeviceProductString(IHS_HIDDevice *device, IHS_Buffer *dest) {
 static int DeviceSerialNumber(IHS_HIDDevice *device, IHS_Buffer *dest) {
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 14)
     IHS_HIDDeviceSDL *sdl = (IHS_HIDDeviceSDL *) device;
-    const char *serial = SDL_GameControllerGetSerial(sdl->controller);
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    const char *serial = controller != NULL ? SDL_GameControllerGetSerial(controller) : NULL;
     if (serial != NULL) {
         IHS_BufferWriteMem(dest, 0, (const unsigned char *) serial, strlen(serial));
     }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
     IHS_BufferWriteMem(dest, 0, (const unsigned char *) "", 1);
     return 0;
