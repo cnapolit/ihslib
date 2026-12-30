@@ -89,8 +89,14 @@ IHS_SessionChannel *IHS_SessionChannelFor(IHS_Session *session, IHS_SessionChann
 
 IHS_SessionChannel *IHS_SessionChannelForType(IHS_Session *session, IHS_SessionChannelType channelType);
 
+/**
+ * Add a channel, which then belongs to the session. If its id is taken or there are too many, it is destroyed.
+ */
 void IHS_SessionChannelAdd(IHS_Session *session, IHS_SessionChannel *channel);
 
+/**
+ * Take a channel out of the session, then stop and destroy it.
+ */
 void IHS_SessionChannelRemove(IHS_Session *session, IHS_SessionChannelId channelId);
 
 void IHS_SessionChannelReceivedPacket(IHS_SessionChannel *channel, IHS_SessionPacket *packet);

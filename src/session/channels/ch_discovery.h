@@ -29,4 +29,14 @@
 
 IHS_SessionChannel *IHS_SessionChannelDiscoveryCreate(IHS_Session *session);
 
+/**
+ * Tell the host that the session ends, and end it once the host answers or doesn't for a while. From any thread, any
+ * number of times.
+ */
 void IHS_SessionChannelDiscoveryDisconnect(IHS_SessionChannel *channel);
+
+/**
+ * End a disconnect that is under way now, and let no more begin. First of all as the session is destroyed: a disconnect
+ * goes through every channel, and the threads of the others may still ask for one.
+ */
+void IHS_SessionChannelDiscoveryClose(IHS_SessionChannel *channel);

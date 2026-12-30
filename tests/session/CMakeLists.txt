@@ -10,6 +10,10 @@ target_link_libraries(ihstest_retransmission PRIVATE ihs-test-session)
 ihs_add_test(disconnect_destroy test_disconnect_destroy.c)
 target_link_libraries(ihstest_disconnect_destroy PRIVATE ihs-test-session)
 
+ihs_add_test(session_lifetime test_session_lifetime.c)
+target_link_libraries(ihstest_session_lifetime PRIVATE ihs-test-session)
+set_tests_properties(session_lifetime PROPERTIES TIMEOUT 60)
+
 ihs_add_test(video_control test_video_control.c)
 target_link_libraries(ihstest_video_control PRIVATE ihs-test-session)
 

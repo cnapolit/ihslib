@@ -55,7 +55,6 @@ IHS_SessionChannel *IHS_SessionChannelDataCreate(const IHS_SessionChannelDataCla
 
 void IHS_SessionChannelDataInit(IHS_SessionChannel *channel, uint16_t windowCapacity) {
     IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
-    dataCh->lock = IHS_MutexCreate();
     dataCh->windowLock = IHS_MutexCreate();
     dataCh->windowCond = IHS_CondCreate();
     dataCh->window = IHS_SessionPacketsWindowCreate(windowCapacity);
@@ -68,14 +67,15 @@ void IHS_SessionChannelDataInit(IHS_SessionChannel *channel, uint16_t windowCapa
 void IHS_SessionChannelDataDeinit(IHS_SessionChannel *channel) {
     IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
 
+    IHS_MutexLock(dataCh->windowLock);
     assert(dataCh->interrupted);
+    IHS_MutexUnlock(dataCh->windowLock);
 
     IHS_ThreadJoin(dataCh->worker);
     IHS_SessionPacketsWindowDestroy(dataCh->window);
     IHS_MutexDestroy(dataCh->windowLock);
     IHS_CondDestroy(dataCh->windowCond);
     dataCh->window = NULL;
-    IHS_MutexDestroy(dataCh->lock);
 }
 
 void IHS_SessionChannelDataReceived(IHS_SessionChannel *channel, IHS_SessionPacket *packet) {
@@ -138,28 +138,29 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
         return;
     }
     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "%s channel started", channelName);
-    while (!channel->interrupted) {
+    while (true) {
+        bool hasFrame = false;
         IHS_MutexLock(channel->windowLock);
-        bool hasFrame;
         /* Every wakeup (each packet that arrives) gives up on what is too old before looking for a frame, as Steam's
          * think does on every pass of its network loop (FUN_00271aa0): waiting on a frame that will never complete
          * must not hold back the ones after it. */
-        for (;;) {
+        while (!channel->interrupted) {
             uint16_t lost = IHS_SessionPacketsWindowExpire(channel->window, MAX_DELAY);
             if (lost > 0) {
                 IHS_SessionLog(channel->base.session, IHS_LogLevelDebug, channelName, "%u packets never arrived", lost);
             }
             hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame);
-            if (hasFrame || channel->interrupted) {
+            if (hasFrame) {
                 break;
             }
             IHS_CondWait(channel->windowCond, channel->windowLock);
         }
         IHS_MutexUnlock(channel->windowLock);
-        if (hasFrame) {
-            ReceivedFrame(channel, &frame);
-            IHS_SessionPacketsWindowReleaseFrame(&frame);
+        if (!hasFrame) {
+            break;
         }
+        ReceivedFrame(channel, &frame);
+        IHS_SessionPacketsWindowReleaseFrame(&frame);
     }
     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "Stopping %s channel", channelName);
     IHS_BufferClear(&frame.body, true);
@@ -167,14 +168,8 @@ static void DataThreadWorker(IHS_SessionChannelData *channel) {
 }
 
 static void DataThreadInterrupt(IHS_SessionChannelData *channel) {
-    if (channel->interrupted) {
-        return;
-    }
-    IHS_MutexLock(channel->lock);
-    channel->interrupted = true;
-    IHS_MutexUnlock(channel->lock);
-
     IHS_MutexLock(channel->windowLock);
+    channel->interrupted = true;
     IHS_CondSignal(channel->windowCond);
     IHS_MutexUnlock(channel->windowLock);
 }

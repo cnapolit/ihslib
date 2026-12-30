@@ -38,10 +38,13 @@
 
 typedef struct {
     IHS_SessionChannel base;
+    /* While a disconnect is under way. Only with the timer's lock held (IHS_TimerLock). */
     IHS_TimerTask *disconnectTimerTask;
+    /* As the session is destroyed. Only with the timer's lock held. */
+    bool closed;
+    /* Once the session has ended. Only with the session's lock held. */
+    bool disconnected;
 } DiscoveryChannel;
-
-static void OnDiscoveryDeinit(IHS_SessionChannel *channel);
 
 static void OnDiscoveryReceived(IHS_SessionChannel *channel, IHS_SessionPacket *packet);
 
@@ -60,7 +63,6 @@ static void DisconnectTimerEnd(void *context);
 
 static const IHS_SessionChannelClass ChannelClass = {
         .received = OnDiscoveryReceived,
-        .deinit = OnDiscoveryDeinit,
         .instanceSize = sizeof(DiscoveryChannel)
 };
 
@@ -71,19 +73,34 @@ IHS_SessionChannel *IHS_SessionChannelDiscoveryCreate(IHS_Session *session) {
 
 void IHS_SessionChannelDiscoveryDisconnect(IHS_SessionChannel *channel) {
     DiscoveryChannel *discoveryCh = (DiscoveryChannel *) channel;
-    discoveryCh->disconnectTimerTask = IHS_TimerTaskStart(channel->session->timers, DisconnectTimerRun,
-                                                          DisconnectTimerEnd, 0, channel);
+    IHS_Timer *timers = channel->session->timers;
+    IHS_TimerLock(timers);
+    /* Asked again while it is under way, there is nothing more to do. A second task would take the first one's place
+     * here, leaving the first to run on the channel after it is freed. */
+    if (discoveryCh->disconnectTimerTask == NULL && !discoveryCh->closed) {
+        discoveryCh->disconnectTimerTask = IHS_TimerTaskStart(timers, DisconnectTimerRun, DisconnectTimerEnd, 0,
+                                                              channel);
+    }
+    IHS_TimerUnlock(timers);
 }
 
-static void OnDiscoveryDeinit(IHS_SessionChannel *channel) {
+void IHS_SessionChannelDiscoveryClose(IHS_SessionChannel *channel) {
     DiscoveryChannel *discoveryCh = (DiscoveryChannel *) channel;
-    if (discoveryCh->disconnectTimerTask != NULL) {
-        // Use StopImmediate so DisconnectTimerEnd fires synchronously here, while
-        // the channel is still valid. With the deferred Stop, the timer thread would
-        // run the end callback after IHS_SessionDestroy had already freed the channel
-        // — DisconnectTimerEnd writes to discoveryChannel->disconnectTimerTask and
-        // calls OnDisconnect, both on freed memory.
-        IHS_TimerTaskStopImmediate(discoveryCh->disconnectTimerTask);
+    IHS_Timer *timers = channel->session->timers;
+    /* Also waits for a disconnect that is just ending on the timer's thread. */
+    IHS_TimerLock(timers);
+    discoveryCh->closed = true;
+    IHS_TimerTask *task = discoveryCh->disconnectTimerTask;
+    if (task != NULL) {
+        // Only stopped, it would end on the timer's thread after the channel is freed: DisconnectTimerEnd writes to it,
+        // and calls OnDisconnect with it.
+        IHS_TimerTaskRemove(task);
+        discoveryCh->disconnectTimerTask = NULL;
+    }
+    IHS_TimerUnlock(timers);
+    if (task != NULL) {
+        // Without the timer's lock, as this calls the application.
+        OnDisconnect(channel);
     }
 }
 
@@ -96,7 +113,6 @@ static void OnDiscoveryReceived(IHS_SessionChannel *channel, IHS_SessionPacket *
             OnUnconnected(channel, packet);
             break;
         case IHS_SessionPacketTypeDisconnect:
-            /* It's not possible to get packet after interruption, so we can safely call OnDisconnect. */
             OnDisconnect(channel);
             break;
         default:
@@ -137,22 +153,27 @@ static void OnUnconnected(IHS_SessionChannel *channel, const IHS_SessionPacket *
 }
 
 static void OnDisconnect(IHS_SessionChannel *channel) {
+    DiscoveryChannel *discoveryCh = (DiscoveryChannel *) channel;
     IHS_Session *session = channel->session;
     assert(session != NULL);
+    /* The host may disconnect, on the session's thread, as we do on the timer's: whichever is first ends the session. */
     IHS_BaseLock((IHS_Base *) session);
-    if (session->base.interrupted) {
+    if (discoveryCh->disconnected) {
         IHS_BaseUnlock((IHS_Base *) session);
         return;
     }
+    discoveryCh->disconnected = true;
     if (session->callbacks.session && session->callbacks.session->disconnected) {
         session->callbacks.session->disconnected(session, session->callbackContexts.session);
     }
+    /* The rest without the session's lock: stopping the heartbeat takes the timer's, which the timer's thread already
+     * holds as it comes here and takes the session's. */
+    IHS_BaseUnlock((IHS_Base *) session);
     IHS_SessionLog(session, IHS_LogLevelInfo, "Session", "Session disconnected");
     IHS_SessionChannel *control = IHS_SessionChannelFor(session, IHS_SessionChannelIdControl);
     IHS_SessionChannelControlStopHeartbeat(control);
     IHS_HIDManagerCloseAll(session->hidManager);
     IHS_SessionInterrupt(session);
-    IHS_BaseUnlock((IHS_Base *) session);
 }
 
 static void OnPingRequest(IHS_SessionChannel *channel, const IHS_SessionPacket *packet,

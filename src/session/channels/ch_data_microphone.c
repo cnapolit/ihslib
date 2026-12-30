@@ -104,8 +104,8 @@ static void ChannelMicrophoneDeinit(IHS_SessionChannel *channel) {
 bool IHS_SessionChannelDataMicrophoneSend(IHS_SessionChannel *channel, const uint8_t *data, size_t len) {
     ChannelMicrophone *mic = (ChannelMicrophone *) channel;
     IHS_SessionFrame frame;
-    IHS_SessionChannelInitializeFrame(channel, &frame, IHS_SessionPacketTypeUnreliable, true, IHS_PACKET_ID_NEXT);
     IHS_MutexLock(mic->sendLock);
+    IHS_SessionChannelInitializeFrame(channel, &frame, IHS_SessionPacketTypeUnreliable, true, IHS_PACKET_ID_NEXT);
     uint16_t frameId = mic->nextFrameId++;
     IHS_MutexUnlock(mic->sendLock);
 
