@@ -29,9 +29,11 @@
 #define RETRANSMISSION_INTERVAL 10
 #define RETRANSMISSION_ATTEMPTS 20
 
+// A packet waiting to be sent again, unless cancelled first. It is in the retransmission's queue for as long as that is
+// so: whoever takes it out, under the lock, decides what becomes of it (a cancel, or the timer sending it). Only its timer
+// task frees it, once ended, so a cancel leaves it to that and never touches it, or the task, after letting go of the lock.
 typedef struct IHS_QueueItem {
     IHS_SessionPacket packet;
-    IHS_TimerTask *task;
     IHS_SessionRetransmission *retransmission;
 } PendingRetransmission;
 
@@ -42,6 +44,8 @@ typedef struct RetransmissionQuery {
 } RetransmissionQuery;
 
 static void RetransmissionQueueItemDestroy(PendingRetransmission *item, void *context);
+
+static bool RetransmissionTake(PendingRetransmission *pending);
 
 static uint64_t RetransmissionTimerRun(int runCount, void *context);
 
@@ -75,15 +79,20 @@ bool IHS_RetransmissionQueue(IHS_SessionRetransmission *retransmission, IHS_Sess
     pending->retransmission = retransmission;
     pending->packet.header.retransmitCount++;
     IHS_BufferTransferOwnership(&packet->body, &pending->packet.body);
-    pending->task = IHS_TimerTaskStart(retransmission->session->timers, RetransmissionTimerRun, RetransmissionTimerEnd,
-                                       RETRANSMISSION_INTERVAL, pending);
+    IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
+                   "Queueing Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
+                   pending->packet.header.channelId, pending->packet.header.packetId,
+                   pending->packet.header.fragmentId, pending->packet.header.retransmitCount);
+    // In the queue before its timer starts, which would otherwise find it cancelled. The timer is started without the lock,
+    // which the timer's thread takes while holding the timer's own, and may have freed the item by the time that returns.
     IHS_MutexLock(retransmission->lock);
     IHS_QueueAppend(retransmission->queue, pending);
     IHS_MutexUnlock(retransmission->lock);
-    IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
-                   "Queued Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
-                   pending->packet.header.channelId, pending->packet.header.packetId,
-                   pending->packet.header.fragmentId, pending->packet.header.retransmitCount);
+    if (IHS_TimerTaskStart(retransmission->session->timers, RetransmissionTimerRun, RetransmissionTimerEnd,
+                           RETRANSMISSION_INTERVAL, pending) == NULL) {
+        RetransmissionTimerEnd(pending);
+        return false;
+    }
     return true;
 }
 
@@ -96,32 +105,37 @@ bool IHS_RetransmissionCancel(IHS_SessionRetransmission *retransmission, IHS_Ses
     };
     IHS_MutexLock(retransmission->lock);
     PendingRetransmission *match = IHS_QueuePollBy(retransmission->queue, RetransmissionPacketPredicate, &query);
+    uint8_t retransmitCount = match != NULL ? match->packet.header.retransmitCount : 0;
     IHS_MutexUnlock(retransmission->lock);
     if (match == NULL) {
         return false;
-    } else if (match->task != NULL) {
-        IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
-                       "Cancelling Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
-                       channelId, packetId, fragmentId, match->packet.header.retransmitCount);
-        IHS_TimerTask *task = match->task;
-        match->task = NULL;
-        IHS_TimerTaskStopImmediate(task);
     }
+    IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
+                   "Cancelling Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
+                   channelId, packetId, fragmentId, retransmitCount);
     return true;
 }
 
 static void RetransmissionQueueItemDestroy(PendingRetransmission *item, void *context) {
     (void) context;
-    IHS_TimerTask *task = item->task;
-    item->task = NULL;
-    if (task != NULL) {
-        IHS_TimerTaskStopImmediate(task);
-    }
+    IHS_SessionPacketClear(&item->packet, true);
+}
+
+// Takes the item out of the queue; false when it was cancelled.
+static bool RetransmissionTake(PendingRetransmission *pending) {
+    IHS_SessionRetransmission *retransmission = pending->retransmission;
+    IHS_MutexLock(retransmission->lock);
+    bool taken = IHS_QueuePollBy(retransmission->queue, RetransmissionIdenticalPredicate, pending) != NULL;
+    IHS_MutexUnlock(retransmission->lock);
+    return taken;
 }
 
 static uint64_t RetransmissionTimerRun(int runCount, void *context) {
     (void) runCount;
     PendingRetransmission *pending = context;
+    if (!RetransmissionTake(pending)) {
+        return 0;
+    }
     IHS_SessionRetransmission *retransmission = pending->retransmission;
     IHS_SessionPacket *packet = &pending->packet;
     IHS_SessionQueuePacket(retransmission->session, packet, packet->header.retransmitCount < RETRANSMISSION_ATTEMPTS);
@@ -136,9 +150,8 @@ static void RetransmissionTimerEnd(void *context) {
                    "Timer ended for Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
                    pending->packet.header.channelId, pending->packet.header.packetId, pending->packet.header.fragmentId,
                    pending->packet.header.retransmitCount);
-    IHS_MutexLock(retransmission->lock);
-    IHS_QueuePollBy(retransmission->queue, RetransmissionIdenticalPredicate, pending);
-    IHS_MutexUnlock(retransmission->lock);
+    // Still in the queue when the timer was destroyed before it was due.
+    RetransmissionTake(pending);
     IHS_SessionPacketClear(&pending->packet, true);
     IHS_QueueItemFree(pending);
 }

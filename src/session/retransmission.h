@@ -40,6 +40,7 @@ typedef struct IHS_SessionRetransmission {
 
 void IHS_RetransmissionInit(IHS_SessionRetransmission *retransmission, IHS_Session *session);
 
+// Only once the session's timers are destroyed, which ends every retransmission still waiting.
 void IHS_RetransmissionDeinit(IHS_SessionRetransmission *retransmission);
 
 bool IHS_RetransmissionQueue(IHS_SessionRetransmission *retransmission, IHS_SessionPacket *packet);
