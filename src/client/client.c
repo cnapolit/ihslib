@@ -38,8 +38,6 @@
 #include "ihs_buffer_ext.h"
 #include "protobuf/pb_utils.h"
 
-static void ClientInitialized(IHS_Base *base, void *context);
-
 static const unsigned char PACKET_MAGIC[8] = {0xff, 0xff, 0xff, 0xff, 0x21, 0x4c, 0x5f, 0xa0};
 
 static void ClientRecvCallback(IHS_Base *base, const IHS_SocketAddress *address, IHS_Buffer *data);
@@ -61,15 +59,10 @@ static const ProtobufCMessageDescriptor *MessageDescriptors[k_ERemoteDeviceStrea
         &cmsg_remote_device_streaming_progress__descriptor,
 };
 
-static IHS_BaseRunCallbacks ClientRunCallbacks = {
-        .initialized = ClientInitialized,
-};
-
 IHS_Client *IHS_ClientCreate(const IHS_ClientConfig *config) {
     IHS_Client *client = malloc(sizeof(IHS_Client));
     memset(client, 0, sizeof(IHS_Client));
     IHS_BaseInit(&client->base, config, ClientRecvCallback, true);
-    IHS_BaseSetRunCallbacks(&client->base, &ClientRunCallbacks, NULL);
     client->timers = IHS_TimerCreate();
 
     client->privCallbacks.discovery = IHS_ClientDiscoveryCallback;
@@ -234,10 +227,3 @@ static void ClientRecvCallback(IHS_Base *base, const IHS_SocketAddress *address,
         protobuf_c_message_free_unpacked(message, NULL);
     }
 }
-
-static void ClientInitialized(IHS_Base *base, void *context) {
-    (void) context;
-    IHS_UDPSocketSetBlocking(base->socket, true);
-    IHS_UDPSocketSetRecvTimeout(base->socket, 10000 /* 10ms */);
-}
-

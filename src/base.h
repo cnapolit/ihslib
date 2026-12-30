@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -69,7 +70,8 @@ struct IHS_Base {
 
     IHS_Thread *worker;
     IHS_Mutex *lock;
-    bool interrupted;
+    /* Set with the lock held, once; read by every thread. */
+    atomic_bool interrupted;
 };
 
 #define IHS_UNUSED(x) (void) (x)
