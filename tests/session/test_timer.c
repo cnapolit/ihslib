@@ -52,6 +52,14 @@ typedef struct {
 static uint64_t reentrant_inner_run(int runCount, void *context);
 static void reentrant_end(void *context);
 
+/** Waits for the timer's thread to count to `target`, however busy the machine is. */
+static void wait_for(atomic_int *counter, int target) {
+    for (int waited = 0; atomic_load(counter) < target; ++waited) {
+        assert(waited < 10000);
+        usleep(1000);
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -79,12 +87,11 @@ int main(int argc, char *argv[]) {
     // to the queue predicate, so the task was never removed and kept firing.
     task_ctx_t stopImmCtx = {.timer = 99, .id = 99, .counter = 0, .until = 0};
     IHS_TimerTask *stopImmTask = IHS_TimerTaskStart(timer1, task_run, task_end, 100, &stopImmCtx);
-    usleep(350 * 1000);
-    int beforeStop = stopImmCtx.counter;
-    assert(beforeStop >= 2);
+    wait_for(&stopImmCtx.counter, 2);
     IHS_TimerTaskStopImmediate(stopImmTask);
+    int atStop = stopImmCtx.counter;
     usleep(350 * 1000);
-    assert(stopImmCtx.counter == beforeStop);
+    assert(stopImmCtx.counter == atStop);
 
     // Contract guard: IHS_TimerTaskStopImmediate's end callback must be safe to call
     // back into the timer subsystem. Today the SDL mutex backend is recursive so even
@@ -98,9 +105,8 @@ int main(int argc, char *argv[]) {
         reentrant_end, 1000000, &reentrantCtx);
     IHS_TimerTaskStopImmediate(outer);
     assert(reentrantCtx.endFired == 1);
-    // Let the inner task (started from the end callback) fire at least once.
-    usleep(150 * 1000);
-    assert(reentrantCtx.reentrantCounter >= 1);
+    // The inner task (started from the end callback) must fire.
+    wait_for(&reentrantCtx.reentrantCounter, 1);
 
     IHS_TimerDestroy(timer1);
     IHS_TimerDestroy(timer2);

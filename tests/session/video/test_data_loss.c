@@ -57,14 +57,18 @@ typedef struct IHS_QueueItem {
 #define FRAME_TICKS (65536 / 60)
 
 static atomic_int submitted = 0;
+/* The id of the frame submitted last, which SendFrame puts at the front of its data. */
+static atomic_int lastSubmitted = 0;
 
 static IHS_StreamVideoSubmitResult OnSubmit(IHS_Session *session, IHS_Buffer *data, IHS_StreamVideoFrameFlag flags,
                                             void *context) {
     (void) session;
-    (void) data;
     (void) flags;
     (void) context;
+    uint16_t frameId;
+    IHS_ReadUInt16LE(IHS_BufferPointer(data), &frameId);
     atomic_fetch_add(&submitted, 1);
+    atomic_store(&lastSubmitted, frameId);
     return IHS_StreamVideoSubmitOK;
 }
 
@@ -89,6 +93,7 @@ static void SleepMillis(long ms) {
 static size_t TakeLossReports(void) {
     size_t count = 0;
     IHS_QueueItem *item;
+    IHS_MutexLock(session->sendQueueMutex);
     while ((item = IHS_QueuePoll(session->sendQueue)) != NULL) {
         QueuedPacket *queued = (QueuedPacket *) item;
         assert(IHS_BufferPointerAt(&queued->packet.body, 0)[0] == k_EStreamDataLost);
@@ -96,6 +101,7 @@ static size_t TakeLossReports(void) {
         IHS_QueueItemFree(item);
         count++;
     }
+    IHS_MutexUnlock(session->sendQueueMutex);
     return count;
 }
 
@@ -117,12 +123,13 @@ static void Deliver(uint16_t packetId, int fragment, uint32_t timestamp, const u
 /* A keyframe every this many frames, as a host sends one now and then; between them, a lost frame stops the picture. */
 #define KEYFRAME_INTERVAL 30
 
-/** Send one frame as FRAME_PACKETS packets, leaving out those for which `drop` says so. */
-static void SendFrame(bool keyframe, bool (*drop)(long index), long *packetIndex) {
+/** Send one frame as FRAME_PACKETS packets, leaving out those for which `drop` says so. Returns whether it is whole. */
+static bool SendFrame(bool keyframe, bool (*drop)(long index), long *packetIndex) {
     uint8_t head[1 + IHS_SESSION_DATA_FRAME_HEADER_SIZE + 7 + 4];
     size_t offset = 0;
+    const uint16_t frameId = nextFrameId++;
     head[offset++] = k_EStreamDataPacket;
-    offset += IHS_WriteUInt16LE(&head[offset], nextFrameId++);
+    offset += IHS_WriteUInt16LE(&head[offset], frameId);
     offset += IHS_WriteUInt32LE(&head[offset], nextTimestamp);
     offset += IHS_WriteUInt16LE(&head[offset], 0);
     offset += IHS_WriteUInt32LE(&head[offset], 0);
@@ -130,13 +137,17 @@ static void SendFrame(bool keyframe, bool (*drop)(long index), long *packetIndex
     head[offset++] = (keyframe ? VideoFrameFlagKeyFrame : 0) | VideoFrameFlagSubFrameAdvance | VideoFrameFlagFrameFinish;
     offset += IHS_WriteUInt16LE(&head[offset], 0);
     offset += IHS_WriteUInt16LE(&head[offset], 0);
-    memset(&head[offset], 0xAB, 4);
-    offset += 4;
+    offset += IHS_WriteUInt16LE(&head[offset], frameId);
+    offset += IHS_WriteUInt16LE(&head[offset], 0xABAB);
     const uint8_t fragment[16] = {0};
+    bool whole = true;
     for (int i = 0; i < FRAME_PACKETS; i++) {
         uint16_t id = nextPacketId++;
         long index = (*packetIndex)++;
-        if (drop != NULL && drop(index)) continue;
+        if (drop != NULL && drop(index)) {
+            whole = false;
+            continue;
+        }
         if (i == 0) {
             Deliver(id, 0, nextTimestamp, head, offset);
         } else {
@@ -144,28 +155,44 @@ static void SendFrame(bool keyframe, bool (*drop)(long index), long *packetIndex
         }
     }
     nextTimestamp += FRAME_TICKS;
+    return whole;
 }
 
-/** Waits for the worker thread to take what it has been given. */
-static int Settle(void) {
-    int last = -1;
-    for (int i = 0; i < 100; i++) {
-        int now = atomic_load(&submitted);
-        if (now == last) break;
-        last = now;
-        SleepMillis(10);
-    }
-    return atomic_load(&submitted);
+/* What is lost holds back the frames after it until they are 100 ms newer. */
+#define LOSS_FRAMES 10
+
+static bool WorkerTookAll(void) {
+    IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
+    IHS_MutexLock(dataCh->windowLock);
+    bool empty = IHS_SessionPacketsWindowSize(dataCh->window) == 0;
+    IHS_MutexUnlock(dataCh->windowLock);
+    return empty;
 }
 
-/** Sends `frames` frames, pausing often enough that the worker never falls 200 ms of stream behind, where it would rightly drop frames as stale. */
+/**
+ * Sends `frames` frames, the last of which must play, and returns how many did. Waits for the worker every few frames
+ * rather than for some time: 100 ms of stream behind, which it soon is on a busy machine, it rightly drops frames.
+ */
 static int Stream(long frames, bool (*drop)(long index)) {
     long packetIndex = 0;
+    int sinceLoss = LOSS_FRAMES;
     for (long f = 0; f < frames; f++) {
-        SendFrame(f % KEYFRAME_INTERVAL == 0, drop, &packetIndex);
-        if (f % 4 == 3) SleepMillis(1);
+        sinceLoss = SendFrame(f % KEYFRAME_INTERVAL == 0, drop, &packetIndex) ? sinceLoss + 1 : 0;
+        if (f % 4 != 3) continue;
+        if (sinceLoss < LOSS_FRAMES) {
+            SleepMillis(1);
+            continue;
+        }
+        for (int waited = 0; !WorkerTookAll(); waited++) {
+            assert(waited < 5000 && "the worker must take every frame");
+            SleepMillis(1);
+        }
     }
-    return Settle();
+    for (int waited = 0; atomic_load(&lastSubmitted) != (uint16_t) (nextFrameId - 1); waited++) {
+        assert(waited < 5000 && "the last frame must play");
+        SleepMillis(1);
+    }
+    return atomic_load(&submitted);
 }
 
 static void SetUp(void) {
@@ -180,6 +207,7 @@ static void SetUp(void) {
     channel = IHS_SessionChannelDataVideoCreate(session, &message);
     assert(channel != NULL);
     atomic_store(&submitted, 0);
+    atomic_store(&lastSubmitted, 0);
     nextPacketId = 1;
     nextFrameId = 1;
     nextSequence = 0;
