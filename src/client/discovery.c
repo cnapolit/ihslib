@@ -30,32 +30,30 @@
 
 static uint64_t DiscoveryTimerRun(int runCount, IHS_Client *client);
 
-static void DiscoveryTimerEnd(IHS_Client *client);
-
 static bool DiscoveryBroadcast(IHS_Client *client);
 
 bool IHS_ClientStartDiscovery(IHS_Client *client, uint32_t interval) {
-    IHS_BaseLock(&client->base);
+    IHS_TimerLock(client->timers);
     if (client->discoveryTimer != NULL) {
-        IHS_BaseUnlock(&client->base);
+        IHS_TimerUnlock(client->timers);
         return false;
     }
     client->discoveryInterval = interval;
-    client->discoveryTimer = IHS_TimerTaskStart(client->timers, (IHS_TimerRunFunction *) DiscoveryTimerRun,
-                                                (IHS_TimerEndFunction *) DiscoveryTimerEnd, 0, client);
-    IHS_BaseUnlock(&client->base);
+    client->discoveryTimer = IHS_TimerTaskStart(client->timers, (IHS_TimerRunFunction *) DiscoveryTimerRun, NULL, 0,
+                                                client);
+    IHS_TimerUnlock(client->timers);
     return true;
 }
 
 bool IHS_ClientStopDiscovery(IHS_Client *client) {
-    IHS_BaseLock(&client->base);
+    IHS_TimerLock(client->timers);
     if (client->discoveryTimer == NULL) {
-        IHS_BaseUnlock(&client->base);
+        IHS_TimerUnlock(client->timers);
         return false;
     }
-    client->discoveryInterval = 0;
+    IHS_TimerTaskStop(client->discoveryTimer);
     client->discoveryTimer = NULL;
-    IHS_BaseUnlock(&client->base);
+    IHS_TimerUnlock(client->timers);
     return true;
 }
 
@@ -80,23 +78,20 @@ void IHS_ClientDiscoveryCallback(IHS_Client *client, const IHS_SocketAddress *ad
 }
 
 static uint64_t DiscoveryTimerRun(int runCount, IHS_Client *client) {
-    if (client->discoveryTimer == NULL) {
-        return 0;
-    }
     IHS_ClientLog(client, IHS_LogLevelVerbose, "Discovery", "Send broadcast");
     DiscoveryBroadcast(client);
+    if (client->discoveryInterval == 0) {
+        // Once only: the task ends with this.
+        client->discoveryTimer = NULL;
+    }
     return client->discoveryInterval;
-}
-
-static void DiscoveryTimerEnd(IHS_Client *client) {
-    IHS_BaseLock(&client->base);
-    client->discoveryTimer = NULL;
-    IHS_BaseUnlock(&client->base);
 }
 
 bool IHS_ClientDiscoverAddress(IHS_Client *client, const IHS_SocketAddress *address) {
     CMsgRemoteClientBroadcastDiscovery discovery = CMSG_REMOTE_CLIENT_BROADCAST_DISCOVERY__INIT;
+    IHS_TimerLock(client->timers);
     PROTOBUF_C_SET_VALUE(discovery, seq_num, client->discoverySeq++);
+    IHS_TimerUnlock(client->timers);
     IHS_SocketAddress target = *address;
     if (target.port == 0) {
         target.port = 27036;

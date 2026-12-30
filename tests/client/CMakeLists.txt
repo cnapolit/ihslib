@@ -1,0 +1,2 @@
+ihs_add_test(client_requests test_client_requests.c)
+set_tests_properties(client_requests PROPERTIES TIMEOUT 60)

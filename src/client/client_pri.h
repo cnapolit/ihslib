@@ -56,6 +56,8 @@ struct IHS_Client {
         IHS_MessageCallback *authorization;
         IHS_MessageCallback *streaming;
     } privCallbacks;
+    /* While each request is under way, and its state (the task's context) with it. Only with the timer's lock held
+     * (IHS_TimerLock), which is not held for the application's callbacks to a response. */
     struct {
         IHS_TimerTask *authorization;
         IHS_TimerTask *streaming;
