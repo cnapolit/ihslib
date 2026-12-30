@@ -29,6 +29,7 @@
 
 #include "session/frame.h"
 #include "session/window.h"
+#include "ihs_thread.h"
 #include "ihs_timer.h"
 
 #include "protobuf/remoteplay.pb-c.h"
@@ -36,9 +37,13 @@
 
 typedef struct IHS_SessionChannelControl {
     IHS_SessionChannel base;
+    /* Held from numbering a message to queueing it: the application, the timer and the session's thread all send, and
+     * the host expects both numbers in order, without gaps or repeats. */
+    IHS_Mutex *sendLock;
     uint64_t sendEncryptSequence;
     uint64_t recvEncryptSequence;
     IHS_SessionPacketsWindow *framePacketWindow;
+    /* Only with the timer's lock held (IHS_TimerLock). */
     IHS_TimerTask *keepAliveTimer;
 } IHS_SessionChannelControl;
 

@@ -45,8 +45,8 @@ typedef struct IHS_SessionChannelData {
     IHS_Cond *windowCond;
 
     IHS_Thread *worker;
+    /* Only with windowLock held */
     bool interrupted;
-    IHS_Mutex *lock;
 } IHS_SessionChannelData;
 
 typedef struct IHS_SessionChannelDataClass {

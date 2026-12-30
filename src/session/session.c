@@ -83,6 +83,7 @@ IHS_Session *IHS_SessionCreate(const IHS_ClientConfig *clientConfig, const IHS_S
     session->state.streamingAudio = true;
     session->state.streamingVideo = true;
 
+    session->channelsLock = IHS_MutexCreate();
     session->numChannels = 3;
 
     session->channels[IHS_SessionChannelIdDiscovery] = IHS_SessionChannelDiscoveryCreate(session);
@@ -113,10 +114,14 @@ void IHS_SessionThreadedJoin(IHS_Session *session) {
 }
 
 void IHS_SessionDestroy(IHS_Session *session) {
-    for (int i = 0; i < session->numChannels; ++i) {
+    IHS_SessionChannelDiscoveryClose(IHS_SessionChannelFor(session, IHS_SessionChannelIdDiscovery));
+    // Closing the devices tells the host over the control channel.
+    IHS_HIDManagerStop(session->hidManager);
+    // The first three last: the threads of the others, joined as they are destroyed, send on them.
+    for (int i = session->numChannels - 1; i >= 0; --i) {
         IHS_SessionChannelDestroy(session->channels[i]);
     }
-    IHS_HIDManagerStop(session->hidManager);
+    IHS_MutexDestroy(session->channelsLock);
     IHS_HIDManagerDestroy(session->hidManager);
     IHS_FrameStatsAggregatorDestroy(session->frameStats);
     IHS_TimerDestroy(session->timers);
@@ -138,9 +143,11 @@ void IHS_SessionInterrupt(IHS_Session *session) {
     IHS_MutexLock(session->sendQueueMutex);
     IHS_CondSignal(session->sendQueueCond);
     IHS_MutexUnlock(session->sendQueueMutex);
+    IHS_MutexLock(session->channelsLock);
     for (int i = session->numChannels - 1; i >= 0; --i) {
         IHS_SessionChannelStop(session->channels[i]);
     }
+    IHS_MutexUnlock(session->channelsLock);
 }
 
 bool IHS_SessionSendPacket(IHS_Session *session, IHS_SessionPacket *packet) {
@@ -265,19 +272,16 @@ static void SessionFinalized(IHS_Base *base, void *context) {
 
 static void SessionSendWorker(void *context) {
     IHS_Session *session = (IHS_Session *) context;
-    while (!session->base.interrupted) {
+    while (true) {
+        QueuedPacket *queued = NULL;
         IHS_MutexLock(session->sendQueueMutex);
-        QueuedPacket *queued;
-        // Poll the first item in the queue
-        while ((queued = IHS_QueuePoll(session->sendQueue)) == NULL) {
-            // Wait till someone add item into the queue
+        // Poll the first item in the queue, or wait till someone adds one. IHS_SessionInterrupt signals with the mutex
+        // held after setting the flag, so checking it before each wait doesn't miss that.
+        while (!session->base.interrupted && (queued = IHS_QueuePoll(session->sendQueue)) == NULL) {
             IHS_CondWait(session->sendQueueCond, session->sendQueueMutex);
-            if (session->base.interrupted) {
-                IHS_MutexUnlock(session->sendQueueMutex);
-                return;
-            }
         }
         IHS_MutexUnlock(session->sendQueueMutex);
+        if (queued == NULL) return;
 
         IHS_SessionSendPacket(session, &queued->packet);
 

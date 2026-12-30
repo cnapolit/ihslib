@@ -67,9 +67,12 @@ bool IHS_SessionSendMicrophoneData(IHS_Session *session, const uint8_t *data, si
     // No channel = server hasn't started mic (or already stopped). Caller should drop.
     // Looking it up each call keeps the function safe to invoke from any thread without
     // the caller having to track channel lifetime.
+    // The lock keeps the session's thread from destroying it meanwhile.
+    IHS_MutexLock(session->channelsLock);
     IHS_SessionChannel *mic = IHS_SessionChannelForType(session, IHS_SessionChannelTypeDataMicrophone);
-    if (mic == NULL) return false;
-    return IHS_SessionChannelDataMicrophoneSend(mic, data, len);
+    const bool sent = mic != NULL && IHS_SessionChannelDataMicrophoneSend(mic, data, len);
+    IHS_MutexUnlock(session->channelsLock);
+    return sent;
 }
 
 void IHS_SessionSetLogFunction(IHS_Session *session, IHS_LogFunction *logFunction) {

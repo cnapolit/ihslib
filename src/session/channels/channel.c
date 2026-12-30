@@ -73,55 +73,62 @@ IHS_SessionChannel *IHS_SessionChannelFor(IHS_Session *session, IHS_SessionChann
     if (channelId <= IHS_SessionChannelIdStats) {
         return session->channels[channelId];
     }
-    for (int i = 0; i < session->numChannels; ++i) {
-        IHS_SessionChannel *channel = session->channels[i];
-        if (channel->id == channelId) return channel;
+    IHS_SessionChannel *found = NULL;
+    IHS_MutexLock(session->channelsLock);
+    for (int i = 0; i < session->numChannels && found == NULL; ++i) {
+        if (session->channels[i]->id == channelId) found = session->channels[i];
     }
-    return NULL;
+    IHS_MutexUnlock(session->channelsLock);
+    return found;
 }
 
 IHS_SessionChannel *IHS_SessionChannelForType(IHS_Session *session, IHS_SessionChannelType channelType) {
     if (channelType <= IHS_SessionChannelTypeStats) {
         return session->channels[channelType];
     }
-    for (int i = 0; i < session->numChannels; ++i) {
-        IHS_SessionChannel *channel = session->channels[i];
-        if (channel->type == channelType) return channel;
+    IHS_SessionChannel *found = NULL;
+    IHS_MutexLock(session->channelsLock);
+    for (int i = 0; i < session->numChannels && found == NULL; ++i) {
+        if (session->channels[i]->type == channelType) found = session->channels[i];
     }
-    return NULL;
+    IHS_MutexUnlock(session->channelsLock);
+    return found;
 }
 
 void IHS_SessionChannelAdd(IHS_Session *session, IHS_SessionChannel *channel) {
-    if (IHS_SessionChannelFor(session, channel->id)) {
-        return;
+    IHS_MutexLock(session->channelsLock);
+    const bool added = session->numChannels < sizeof(session->channels) / sizeof(session->channels[0]) &&
+                       IHS_SessionChannelFor(session, channel->id) == NULL;
+    if (added) {
+        session->channels[session->numChannels] = channel;
+        session->numChannels++;
     }
-    IHS_SessionLog(session, IHS_LogLevelInfo, "Channel", "Adding channel %u", channel->id);
-    session->channels[session->numChannels] = channel;
-    session->numChannels++;
+    // Interrupted meanwhile, the session has stopped its channels without this one.
+    const bool stop = !added || session->base.interrupted;
+    IHS_MutexUnlock(session->channelsLock);
+    IHS_SessionLog(session, IHS_LogLevelInfo, "Channel", added ? "Adding channel %u" : "Refusing channel %u", channel->id);
+    if (stop) IHS_SessionChannelStop(channel);
+    if (!added) IHS_SessionChannelDestroy(channel);
 }
 
 void IHS_SessionChannelRemove(IHS_Session *session, IHS_SessionChannelId channelId) {
     if (channelId < IHS_SessionChannelIdDataStart) return;
-    int channelIndex = -1;
+    IHS_SessionChannel *removed = NULL;
+    IHS_MutexLock(session->channelsLock);
     for (int i = 0; i < session->numChannels; ++i) {
-        IHS_SessionChannel *channel = session->channels[i];
-        if (channel->id == channelId) {
-            channelIndex = i;
-            break;
-        }
-    }
-    if (channelIndex < 0) return;
-    IHS_SessionLog(session, IHS_LogLevelInfo, "Channel", "Removing channel %u", channelId);
-    IHS_SessionChannel *channelToRemove = session->channels[channelIndex];
-    IHS_SessionChannelStop(channelToRemove);
-    IHS_SessionChannelDestroy(channelToRemove);
-    int remaining = session->numChannels - 1 - channelIndex;
-    if (remaining > 0) {
-        memmove(&session->channels[channelIndex], &session->channels[channelIndex + 1],
-                remaining * sizeof(IHS_SessionChannel *));
-    } else {
+        if (session->channels[i]->id != channelId) continue;
+        removed = session->channels[i];
         session->numChannels--;
+        memmove(&session->channels[i], &session->channels[i + 1],
+                (session->numChannels - i) * sizeof(IHS_SessionChannel *));
+        break;
     }
+    IHS_MutexUnlock(session->channelsLock);
+    if (removed == NULL) return;
+    IHS_SessionLog(session, IHS_LogLevelInfo, "Channel", "Removing channel %u", channelId);
+    // Without the lock: this waits for the channel's thread.
+    IHS_SessionChannelStop(removed);
+    IHS_SessionChannelDestroy(removed);
 }
 
 void IHS_SessionChannelReceivedPacket(IHS_SessionChannel *channel, IHS_SessionPacket *packet) {

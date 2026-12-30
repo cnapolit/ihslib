@@ -22,9 +22,9 @@
 // writing through `discoveryChannel->disconnectTimerTask` and calling
 // OnDisconnect on the freed channel + session.
 //
-// The fix calls IHS_TimerTaskStopImmediate from OnDiscoveryDeinit so the timer
-// task is removed (and its end callback fired) synchronously while the channel
-// is still valid.
+// IHS_SessionDestroy starts with IHS_SessionChannelDiscoveryClose, so the timer
+// task is removed (and the disconnect ended) synchronously while the channel is
+// still valid.
 //
 // This test exercises both the immediate destroy path (no time for the timer to
 // fire) and a destroy-after-brief-sleep path (timer is mid-execution). Run under
@@ -43,9 +43,8 @@ static void test_destroy_immediately_after_disconnect(void) {
     IHS_Session *session = IHS_TestSessionCreate();
     IHS_SessionChannel *discovery = IHS_SessionChannelFor(session, IHS_SessionChannelIdDiscovery);
     IHS_SessionChannelDiscoveryDisconnect(discovery);
-    // No sleep: race the destroy against the timer thread's first poll. The fix
-    // (StopImmediate in OnDiscoveryDeinit) removes the task before Destroy frees
-    // the channel.
+    // No sleep: race the destroy against the timer thread's first poll. Closing
+    // the channel removes the task before Destroy frees it.
     IHS_SessionDestroy(session);
 }
 
@@ -55,8 +54,8 @@ static void test_destroy_after_timer_starts_firing(void) {
     IHS_SessionChannelDiscoveryDisconnect(discovery);
     // Sleep long enough for the timer thread to enter TaskExecute. The timer thread
     // polls every ~1 ms; 20 ms guarantees at least one fire of DisconnectTimerRun
-    // (which would otherwise reschedule every 100 ms). StopImmediate must still
-    // remove the task cleanly under contention with the worker thread.
+    // (which would otherwise reschedule every 100 ms). It must still be removed
+    // cleanly under contention with the worker thread.
     usleep(20 * 1000);
     IHS_SessionDestroy(session);
 }

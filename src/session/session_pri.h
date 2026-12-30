@@ -59,9 +59,10 @@ typedef enum IHS_SessionConnectionState {
 
 typedef struct IHS_SessionState {
     IHS_SessionConnectionState connectionState;
-    int mtu;
-    uint8_t connectionId;
-    uint8_t hostConnectionId;
+    /* Set on the session's thread as it connects. Any thread that sends reads them. */
+    atomic_int mtu;
+    atomic_uchar connectionId;
+    atomic_uchar hostConnectionId;
     /**
      * Negotiated stream-enable flags from CSetStreamingClientConfig. Default true at
      * session creation since the streaming request asked for all three; the server
@@ -69,7 +70,7 @@ typedef struct IHS_SessionState {
      * BStreamingAudio / BStreamingVideo accessors reading from
      * clientConfig.enable_*_streaming.
      */
-    bool streamingInput;
+    atomic_bool streamingInput;
     bool streamingAudio;
     bool streamingVideo;
 } IHS_SessionState;
@@ -80,8 +81,11 @@ struct IHS_Session {
     IHS_Base base;
     IHS_SessionInfo info;
     IHS_SessionState state;
+    /* The first three are there for the session's whole life. Those after come and go on the session's thread, and only
+     * with channelsLock held. */
     uint8_t numChannels;
     IHS_SessionChannel *channels[16];
+    IHS_Mutex *channelsLock;
     IHS_Thread *sendThread;
     IHS_Cond *sendQueueCond;
     IHS_Mutex *sendQueueMutex;
