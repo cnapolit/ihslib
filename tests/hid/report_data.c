@@ -25,6 +25,7 @@
 #include <assert.h>
 #include <string.h>
 #include "hid/report.h"
+#include "crc32.h"
 
 /**
  * Reports pile up while none are sent. Growing for the next one moves those before it, and the message pointed at where
@@ -55,7 +56,41 @@ static void TestManyReports(size_t reportLength) {
     IHS_HIDReportHolderDeinit(&holder);
 }
 
+/** What is left of many reports the host never took: the state they end in, which the next delta builds on. */
+static void TestKeepLatest(void) {
+    IHS_HIDReportHolder holder;
+    IHS_HIDReportHolderInit(&holder, 3);
+    uint8_t states[4][48] = {{0}, {1}, {2}, {3}};
+    IHS_HIDReportHolderKeepLatest(&holder);
+    assert(IHS_HIDReportHolderGetMessage(&holder) == NULL);
+
+    // None before the host asked for reports, which it gets a full one for.
+    IHS_HIDReportHolderAddDelta(&holder, states[0], states[1], 48);
+    IHS_HIDReportHolderKeepLatest(&holder);
+    assert(IHS_HIDReportHolderGetMessage(&holder) == NULL);
+
+    IHS_HIDReportHolderSetReportLength(&holder, 65);
+    IHS_HIDReportHolderAddFull(&holder, states[0], 48);
+    IHS_HIDReportHolderAddDelta(&holder, states[0], states[1], 48);
+    IHS_HIDReportHolderKeepLatest(&holder);
+    IHS_HIDReportHolderAddDelta(&holder, states[1], states[2], 48);
+    IHS_HIDReportHolderKeepLatest(&holder);
+    IHS_HIDReportHolderKeepLatest(&holder);
+    IHS_HIDReportHolderAddDelta(&holder, states[2], states[3], 48);
+    IHS_HIDDeviceReportMessage *report = IHS_HIDReportHolderGetMessage(&holder);
+    assert(report->n_reports == 2);
+    assert(report->reports[0]->has_full_report && !report->reports[0]->has_delta_report);
+    assert(report->reports[0]->full_report.len == 48);
+    assert(memcmp(report->reports[0]->full_report.data, states[2], 48) == 0);
+    assert(report->reports[1]->has_delta_report);
+    assert(report->reports[1]->delta_report_crc == IHS_CRC32(states[3], 48));
+    IHS_HIDReportHolderResetMessage(&holder);
+    assert(IHS_HIDReportHolderGetMessage(&holder) == NULL);
+    IHS_HIDReportHolderDeinit(&holder);
+}
+
 int main() {
+    TestKeepLatest();
     TestManyReports(65);
     // As long as the state itself, which leaves less room than the bitmap and every byte take.
     TestManyReports(48);

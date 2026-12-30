@@ -104,7 +104,10 @@ int IHS_HIDDeviceSDLWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dat
             break;
         }
         case COMMAND_SET_REQUESTED_REPORT_VERSION: {
+            // Events change the state on other threads.
+            IHS_HIDDeviceLock(device);
             IHS_HIDReportSDLSetRequestedReportVersion(&sdl->states.current, command->byte.value);
+            IHS_HIDDeviceUnlock(device);
             break;
         }
         case COMMAND_SET_PS5_RUMBLE: {
@@ -122,19 +125,21 @@ int IHS_HIDDeviceSDLWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dat
 }
 
 void HandleRumble(IHS_HIDDeviceSDL *sdl, const RumbleCommand *rumble) {
-#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
     IHS_HIDDeviceLog(&sdl->base, IHS_LogLevelVerbose, "HID.SDL", "Rumble(dur=%u, lo=%u, hi=%u)", rumble->durationMs,
                      rumble->lowFreq, rumble->highFreq);
-    SDL_GameControllerRumble(sdl->controller, rumble->lowFreq, rumble->highFreq, rumble->durationMs);
+#if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    if (controller != NULL) {
+        SDL_GameControllerRumble(controller, rumble->lowFreq, rumble->highFreq, rumble->durationMs);
+    }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #else
+    IHS_HIDDeviceSDLLockController(sdl);
     if (sdl->haptic == NULL) {
-        IHS_HIDDeviceLog(&sdl->base, IHS_LogLevelVerbose, "HID.SDL",
-                         "Rumble(dur=%u, lo=%u, hi=%u) (haptic not supported)", rumble->durationMs, rumble->lowFreq,
-                         rumble->highFreq);
+        IHS_HIDDeviceSDLUnlockController(sdl);
+        IHS_HIDDeviceLog(&sdl->base, IHS_LogLevelVerbose, "HID.SDL", "Haptic not supported");
         return;
     }
-    IHS_HIDDeviceLog(&sdl->base, IHS_LogLevelVerbose, "HID.SDL", "Rumble(dur=%u, lo=%u, hi=%u)", rumble->durationMs,
-                     rumble->lowFreq, rumble->highFreq);
     SDL_HapticEffect effect = {.leftright = {
             .type = SDL_HAPTIC_LEFTRIGHT,
             .length = rumble->durationMs,
@@ -149,6 +154,7 @@ void HandleRumble(IHS_HIDDeviceSDL *sdl, const RumbleCommand *rumble) {
     if (sdl->hapticEffectId != -1) {
         SDL_HapticRunEffect(sdl->haptic, sdl->hapticEffectId, 1);
     }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
 }
 
@@ -156,20 +162,32 @@ static void HandleRumbleTriggers(IHS_HIDDeviceSDL *sdl, const RumbleCommand *rum
     IHS_HIDDeviceLog(&sdl->base, IHS_LogLevelInfo, "HID.SDL", "RumbleTriggers(dur=%u, lo=%u, hi=%u)",
                      rumble->durationMs, rumble->lowFreq, rumble->highFreq);
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 14)
-    SDL_GameControllerRumbleTriggers(sdl->controller, rumble->lowFreq, rumble->highFreq, rumble->durationMs);
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    if (controller != NULL) {
+        SDL_GameControllerRumbleTriggers(controller, rumble->lowFreq, rumble->highFreq, rumble->durationMs);
+    }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
 }
 
 static void HandleSetLED(IHS_HIDDeviceSDL *sdl, const LEDCommand *led) {
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 14)
-    SDL_GameControllerSetLED(sdl->controller, led->r, led->g, led->b);
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    if (controller != NULL) {
+        SDL_GameControllerSetLED(controller, led->r, led->g, led->b);
+    }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
 }
 
 static void HandleSetSensorEnabled(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte) {
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 14)
-    SDL_GameControllerSetSensorEnabled(sdl->controller, SDL_SENSOR_ACCEL, byte->value);
-    SDL_GameControllerSetSensorEnabled(sdl->controller, SDL_SENSOR_GYRO, byte->value);
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    if (controller != NULL) {
+        SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_ACCEL, byte->value);
+        SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_GYRO, byte->value);
+    }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
 }
 
@@ -182,7 +200,11 @@ static void HandleSetPS5Rumble(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte) {
 
 static void HandleSetPlayerIndex(IHS_HIDDeviceSDL *sdl, const ByteCommand *byte) {
 #if IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
-    SDL_GameControllerSetPlayerIndex(sdl->controller, byte->value);
+    SDL_GameController *controller = IHS_HIDDeviceSDLLockController(sdl);
+    if (controller != NULL) {
+        SDL_GameControllerSetPlayerIndex(controller, byte->value);
+    }
+    IHS_HIDDeviceSDLUnlockController(sdl);
 #endif
     sdl->playerIndex = byte->value;
 }

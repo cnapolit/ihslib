@@ -49,8 +49,12 @@ struct IHS_TimerTask {
 static struct {
     IHS_Queue *timers;
     IHS_Mutex *lock;
+    /** Signalled as there is a timer to run, or `quit` is set. */
+    IHS_Cond *changed;
+    /** Runs every timer, from the first one created until IHS_TimerQuit; it sleeps while there is none. */
     IHS_Thread *thread;
-} state = {NULL, NULL, NULL};
+    bool quit;
+} state = {NULL, NULL, NULL, NULL, false};
 
 static void TimerThreadWorker();
 
@@ -75,13 +79,25 @@ static void TaskDestroy(IHS_TimerTask *task, IHS_Timer *timer);
 
 void IHS_TimerInit() {
     state.lock = IHS_MutexCreate();
+    state.changed = IHS_CondCreate();
+    state.quit = false;
     state.timers = IHS_QueueCreate(sizeof(IHS_Timer));
 }
 
 void IHS_TimerQuit() {
     IHS_MutexLock(state.lock);
+    state.quit = true;
+    IHS_CondSignal(state.changed);
+    IHS_Thread *thread = state.thread;
+    state.thread = NULL;
+    IHS_MutexUnlock(state.lock);
+    if (thread != NULL) {
+        IHS_ThreadJoin(thread);
+    }
+    IHS_MutexLock(state.lock);
     IHS_QueueDestroy(state.timers, (IHS_QueueConsumerFunction *) TimerDestroy, NULL);
     IHS_MutexUnlock(state.lock);
+    IHS_CondDestroy(state.changed);
     IHS_MutexDestroy(state.lock);
 }
 
@@ -94,25 +110,19 @@ IHS_Timer *IHS_TimerCreate() {
     if (state.thread == NULL) {
         state.thread = IHS_ThreadCreate(TimerThreadWorker, "IHS.Timer", NULL);
     }
+    IHS_CondSignal(state.changed);
     IHS_MutexUnlock(state.lock);
     return (IHS_Timer *) timer;
 }
 
 void IHS_TimerDestroy(IHS_Timer *timer) {
+    // The timers' thread holds this while it runs them, so it isn't at this one, and won't be again. It is left running:
+    // stopping it with the last timer raced a timer created meanwhile, which then never ran.
     IHS_MutexLock(state.lock);
-
     IHS_Timer *matched = (IHS_Timer *) IHS_QueuePollBy(state.timers, ItemIdentical, timer);
     assert(matched == timer);
     TimerDestroy(matched, NULL);
     IHS_QueueItemFree((IHS_QueueItem *) matched);
-    // All timer are removed
-    if (IHS_QueueIsEmpty(state.timers)) {
-        IHS_MutexUnlock(state.lock);
-        IHS_ThreadJoin(state.thread);
-
-        IHS_MutexLock(state.lock);
-        state.thread = NULL;
-    }
     IHS_MutexUnlock(state.lock);
 }
 
@@ -209,14 +219,20 @@ uint64_t IHS_TimerNow() {
 }
 
 static void TimerThreadWorker() {
-    size_t iterated;
-    do {
+    while (true) {
         IHS_MutexLock(state.lock);
-        iterated = IHS_QueuePollEach(state.timers, (IHS_QueuePredicateFunction *) TimerExecute, NULL,
-                                     (IHS_QueueConsumerFunction *) TimerDestroy, NULL);
+        while (!state.quit && IHS_QueueIsEmpty(state.timers)) {
+            IHS_CondWait(state.changed, state.lock);
+        }
+        if (state.quit) {
+            IHS_MutexUnlock(state.lock);
+            return;
+        }
+        IHS_QueuePollEach(state.timers, (IHS_QueuePredicateFunction *) TimerExecute, NULL,
+                          (IHS_QueueConsumerFunction *) TimerDestroy, NULL);
         IHS_MutexUnlock(state.lock);
         usleep(1000);
-    } while (iterated > 0);
+    }
 }
 
 static bool ItemIdentical(IHS_QueueItem *item, void *context) {

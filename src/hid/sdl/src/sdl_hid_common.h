@@ -44,6 +44,10 @@ typedef struct IHS_HIDDeviceSDL {
      */
     bool controllerManaged;
     SDL_JoystickID instanceId;
+    /**
+     * NULL once the device is closed. Only between IHS_HIDDeviceSDLLockController and IHS_HIDDeviceSDLUnlockController,
+     * as is the haptic: another thread may be closing the device.
+     */
     SDL_GameController *controller;
     int playerIndex;
 #if !IHS_HID_SDL_TARGET_ATLEAST(2, 0, 9)
@@ -59,6 +63,16 @@ typedef struct IHS_HIDDeviceSDL {
 IHS_HIDDevice *IHS_HIDDeviceSDLCreate(IHS_HIDProvider *provider, SDL_GameController *controller, bool managed);
 
 bool IHS_HIDDeviceIsSDL(const IHS_HIDDevice *device);
+
+/**
+ * Keeps the controller from being closed until IHS_HIDDeviceSDLUnlockController. This is SDL's own lock, which its
+ * functions take as well, and event watches run with: another lock around them could be taken in the other order there.
+ *
+ * @return NULL if the device is closed, to be unlocked all the same
+ */
+SDL_GameController *IHS_HIDDeviceSDLLockController(IHS_HIDDeviceSDL *device);
+
+void IHS_HIDDeviceSDLUnlockController(IHS_HIDDeviceSDL *device);
 
 int IHS_HIDDeviceSDLWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dataLen);
 

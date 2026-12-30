@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <stdatomic.h>
 #include "ihs_timer.h"
+#include "ihs_thread.h"
 
 typedef struct task_t {
     int timer;
@@ -58,6 +59,34 @@ static void wait_for(atomic_int *counter, int target) {
         assert(waited < 10000);
         usleep(1000);
     }
+}
+
+static uint64_t count_run(int runCount, void *context) {
+    (void) runCount;
+    atomic_fetch_add((atomic_int *) context, 1);
+    return 1;
+}
+
+static void create_and_destroy(void *context) {
+    (void) context;
+    for (int i = 0; i < 200; ++i) {
+        IHS_Timer *timer = IHS_TimerCreate();
+        atomic_int counter = 0;
+        IHS_TimerTaskStart(timer, count_run, NULL, 0, &counter);
+        wait_for(&counter, 1);
+        IHS_TimerDestroy(timer);
+        // Not run again once destroyed.
+        int destroyed = atomic_load(&counter);
+        if (i % 20 == 0) usleep(3000);
+        assert(atomic_load(&counter) == destroyed);
+    }
+}
+
+/** As sessions start and end on threads of their own: a timer made while the last other one goes runs all the same. */
+static void test_create_while_destroyed(void) {
+    IHS_Thread *threads[2];
+    for (int i = 0; i < 2; ++i) threads[i] = IHS_ThreadCreate(create_and_destroy, "timers", NULL);
+    for (int i = 0; i < 2; ++i) IHS_ThreadJoin(threads[i]);
 }
 
 int main(int argc, char *argv[]) {
@@ -110,6 +139,14 @@ int main(int argc, char *argv[]) {
 
     IHS_TimerDestroy(timer1);
     IHS_TimerDestroy(timer2);
+    test_create_while_destroyed();
+    IHS_TimerQuit();
+
+    // And once more, after it was quit; without a timer, too.
+    IHS_TimerInit();
+    create_and_destroy(NULL);
+    IHS_TimerQuit();
+    IHS_TimerInit();
     IHS_TimerQuit();
 
     assert(timer1_ctx1.counter < 20);

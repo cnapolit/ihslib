@@ -455,7 +455,13 @@ static void OnSetClientConfig(IHS_SessionChannel *channel, const CSetStreamingCl
     // Each flag is only updated if the server actually included it; absent fields keep the
     // current value (which started at true at session creation).
     if (config->has_enable_input_streaming) {
-        session->state.streamingInput = config->enable_input_streaming;
+        bool enabled = config->enable_input_streaming;
+        bool resumed = enabled && !session->state.streamingInput;
+        session->state.streamingInput = enabled;
+        if (resumed) {
+            // What changed meanwhile, such as a button let go of.
+            IHS_SessionHIDSendReport(session);
+        }
     }
     if (config->has_enable_audio_streaming) {
         session->state.streamingAudio = config->enable_audio_streaming;

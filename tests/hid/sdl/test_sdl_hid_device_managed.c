@@ -44,6 +44,33 @@
 
 static bool SupportsManaged();
 
+static void WriteWorker(void *context) {
+    IHS_HIDDevice *device = context;
+    const static uint8_t rumble[21] = {0x1, 0xff, 0xff, 0xff, 0xff, 0x88, 0x13,};
+    const static uint8_t led[21] = {0x5, 0xff, 0x0, 0x0,};
+    const static uint8_t caps[21] = {0x04};
+    IHS_Buffer buffer = IHS_BUFFER_INIT(256, 256);
+    for (int i = 0; i < 200; ++i) {
+        IHS_HIDDeviceWrite(device, rumble, 21);
+        IHS_HIDDeviceWrite(device, led, 21);
+        IHS_HIDDeviceGetFeatureReport(device, caps, 21, &buffer, 65);
+        IHS_BufferClear(&buffer, false);
+    }
+    IHS_BufferClear(&buffer, true);
+}
+
+/** The host still writes to a pad as it is unplugged. */
+static void TestWriteWhileClosed(IHS_HIDManager *manager, const char *path) {
+    for (int i = 0; i < 50; ++i) {
+        IHS_HIDManagedDevice *managed = IHS_HIDManagerOpenDevice(manager, path);
+        assert(managed != NULL);
+        IHS_Thread *writer = IHS_ThreadCreate(WriteWorker, "ihs-write", managed->device);
+        SDL_Delay(i % 3);
+        IHS_HIDManagedDeviceClose(managed);
+        IHS_ThreadJoin(writer);
+    }
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -138,6 +165,8 @@ int main(int argc, char *argv[]) {
     IHS_BufferClear(&buffer, true);
 
     IHS_HIDManagedDeviceClose(managed);
+
+    TestWriteWhileClosed(manager, path);
 
     IHS_SessionDestroy(session);
 
