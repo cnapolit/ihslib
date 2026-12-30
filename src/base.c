@@ -36,6 +36,8 @@
 #include "crypto.h"
 #include "ihs_buffer.h"
 
+#define RECEIVE_TIMEOUT_US 10000
+
 static void BaseWorker(IHS_Base *base);
 
 static void BaseUpdateSecretKey(IHS_Base *base, const uint8_t *secretKey);
@@ -148,6 +150,9 @@ bool IHS_BaseStartWorker(IHS_Base *base, const char *name) {
     // (the timer, the caller) as soon as this returns, and a socket the worker had not opened yet dropped their
     // first sends, such as a one-off unicast discovery.
     base->socket = IHS_UDPSocketOpen(base->broadcast);
+    // The worker only looks at `interrupted` between receives: without a timeout it would stay in one for as long as
+    // the host sends nothing, and a host that is gone never does.
+    IHS_UDPSocketSetRecvTimeout(base->socket, RECEIVE_TIMEOUT_US);
     base->worker = IHS_ThreadCreate((IHS_ThreadFunction *) BaseWorker, name, base);
     IHS_BaseLog(base, IHS_LogLevelInfo, "Worker", "Worker thread %s created", name);
     IHS_BaseUnlock(base);
