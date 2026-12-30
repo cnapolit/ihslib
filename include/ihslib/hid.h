@@ -99,12 +99,17 @@ struct IHS_HIDDevice {
 struct IHS_HIDDeviceClass {
     IHS_HIDDevice *(*alloc)(const IHS_HIDDeviceClass *cls);
 
+    /**
+     * Free the instance. As the session is destroyed, not right after `close`: other threads may still hold it then.
+     * @param device Device instance
+     */
     void (*free)(IHS_HIDDevice *device);
 
     void (*opened)(IHS_HIDDevice *device);
 
     /**
-     * Close underlying resources
+     * Close underlying resources. Called once. No `poll` is running or follows, but another callback may still be
+     * running on another thread.
      * @param device Device instance
      */
     void (*close)(IHS_HIDDevice *device);

@@ -33,6 +33,8 @@
 
 #include "protobuf/pb_utils.h"
 
+static size_t DeltaBitmapSize(size_t reportLen);
+
 static int ComputeDelta(const uint8_t *previous, const uint8_t *current, size_t inputLen, size_t reportLen,
                         uint8_t *delta);
 
@@ -42,7 +44,6 @@ void IHS_HIDReportHolderInit(IHS_HIDReportHolder *holder, uint32_t deviceId) {
     IHS_BufferInit(&holder->dataBuffer, 256, 8192);
     IHS_ArrayListInit(&holder->reportItems, sizeof(CHIDDeviceInputReport));
     IHS_ArrayListInit(&holder->reportPointers, sizeof(CHIDDeviceInputReport *));
-    holder->report.reports = holder->reportPointers.data;
     holder->reportLength = 0;
     holder->lastSent = NULL;
     holder->lastSentLen = 0;
@@ -88,17 +89,14 @@ void IHS_HIDReportHolderAddFull(IHS_HIDReportHolder *holder, const uint8_t *curr
 
     chiddevice_input_report__init(item);
     item->has_full_report = true;
-    item->full_report.data = data;
     item->full_report.len = len;
-
-    IHS_ArrayListAppend(&holder->reportPointers, &item);
-    holder->report.n_reports = holder->reportItems.size;
 }
 
 void IHS_HIDReportHolderAddDelta(IHS_HIDReportHolder *holder, const uint8_t *previous, const uint8_t *current,
                                  size_t len) {
     Stash(holder, current, len);
-    uint8_t *data = IHS_BufferPointerForAppend(&holder->dataBuffer, holder->reportLength);
+    // At most the bitmap of what changed, and every byte.
+    uint8_t *data = IHS_BufferPointerForAppend(&holder->dataBuffer, DeltaBitmapSize(holder->reportLength) + len);
     int deltaLen = ComputeDelta(previous, current, len, holder->reportLength, data);
     holder->dataBuffer.size += deltaLen;
     // Send the data and CRC
@@ -107,19 +105,28 @@ void IHS_HIDReportHolderAddDelta(IHS_HIDReportHolder *holder, const uint8_t *pre
 
     chiddevice_input_report__init(item);
     item->has_delta_report = true;
-    item->delta_report.data = data;
     item->delta_report.len = deltaLen;
     PROTOBUF_C_P_SET_VALUE(item, delta_report_crc, crc);
     PROTOBUF_C_P_SET_VALUE(item, delta_report_size, len);
-
-    IHS_ArrayListAppend(&holder->reportPointers, &item);
-    holder->report.n_reports = holder->reportItems.size;
 }
 
 IHS_HIDDeviceReportMessage *IHS_HIDReportHolderGetMessage(IHS_HIDReportHolder *holder) {
     if (holder->reportItems.size == 0) {
         return NULL;
     }
+    // Only pointed at each other now: adding a report may move the items and the data of those before it. The data
+    // lies in the buffer in the items' order.
+    uint8_t *data = IHS_BufferPointer(&holder->dataBuffer);
+    IHS_ArrayListClear(&holder->reportPointers);
+    for (size_t i = 0; i < holder->reportItems.size; ++i) {
+        CHIDDeviceInputReport *item = IHS_ArrayListGet(&holder->reportItems, i);
+        ProtobufCBinaryData *bytes = item->has_full_report ? &item->full_report : &item->delta_report;
+        bytes->data = data;
+        data += bytes->len;
+        IHS_ArrayListAppend(&holder->reportPointers, &item);
+    }
+    holder->report.reports = holder->reportPointers.data;
+    holder->report.n_reports = holder->reportPointers.size;
     return &holder->report;
 }
 
@@ -139,9 +146,13 @@ void IHS_HIDReportHolderResetMessage(IHS_HIDReportHolder *holder) {
     }
 }
 
+static size_t DeltaBitmapSize(size_t reportLen) {
+    return (reportLen + 7) >> 3;
+}
+
 static int ComputeDelta(const uint8_t *previous, const uint8_t *current, size_t inputLen, size_t reportLen,
                         uint8_t *delta) {
-    int size = (int) (reportLen + 7) >> 3;
+    int size = (int) DeltaBitmapSize(reportLen);
     memset(delta, 0, size);
     for (size_t i = 0; i < inputLen; ++i) {
         if (previous[i] == current[i]) {

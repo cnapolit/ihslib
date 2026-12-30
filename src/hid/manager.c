@@ -40,44 +40,45 @@ IHS_HIDManager *IHS_HIDManagerCreate() {
     IHS_HIDManager *manager = calloc(1, sizeof(IHS_HIDManager));
     IHS_ArrayListInit(&manager->providers, sizeof(IHS_HIDProvider *));
     IHS_ArrayListInit(&manager->devices, sizeof(IHS_HIDManagedDevice *));
-    IHS_ArrayListInit(&manager->inputReports, sizeof(IHS_HIDDeviceReportMessage *));
     manager->devicesLock = IHS_MutexCreate();
     return manager;
 }
 
-void IHS_HIDManagerDestroy(IHS_HIDManager *manager) {
+void IHS_HIDManagerStop(IHS_HIDManager *manager) {
     if (manager->pollTimer != NULL) {
         IHS_TimerTaskStop(manager->pollTimer);
         manager->pollTimer = NULL;
     }
-    // Defensively close anything still open. Discovery deinit normally runs CloseAll, but
-    // tests / abnormal teardown paths may skip that; the second CloseAll is a no-op once
-    // every device is marked closed.
+    // Usually closed by now, as the session disconnected, but a session may be destroyed without that.
     IHS_HIDManagerCloseAll(manager);
+}
+
+void IHS_HIDManagerDestroy(IHS_HIDManager *manager) {
+    assert(manager->pollTimer == NULL);
     for (size_t i = 0, j = manager->providers.size; i < j; ++i) {
         IHS_HIDProvider *provider = *((IHS_HIDProvider **) IHS_ArrayListGet(&manager->providers, i));
         assert(provider->manager == manager);
         provider->manager = NULL;
     }
-    // Every slot holds a managed device that's already been through ManagedDeviceClose
-    // (so the inner IHS_HIDDevice is gone). Reclaim the outer struct + its lock + holder.
+    // Every slot holds a managed device that's already been through ManagedDeviceClose.
+    // Reclaim the device, and the outer struct + its lock + holder.
     for (size_t i = 0, j = manager->devices.size; i < j; ++i) {
         IHS_HIDManagedDevice *managed = *((IHS_HIDManagedDevice **) IHS_ArrayListGet(&manager->devices, i));
         assert(managed->closed);
+        managed->device->cls->free(managed->device);
         IHS_HIDReportHolderDeinit(&managed->reportHolder);
         IHS_MutexDestroy(managed->lock);
         free(managed);
     }
     IHS_ArrayListDeinit(&manager->devices);
     IHS_ArrayListDeinit(&manager->providers);
-    IHS_ArrayListDeinit(&manager->inputReports);
     IHS_MutexDestroy(manager->devicesLock);
     free(manager);
 }
 
 void IHS_HIDManagerCloseAll(IHS_HIDManager *manager) {
     // ManagedDeviceClose grabs per-device locks and re-enters the manager via
-    // RemoveClosedDevice (which itself takes devicesLock). Snapshot under the list lock,
+    // MarkDeviceClosed (which itself takes devicesLock). Snapshot under the list lock,
     // release it, then close each device — keeps the critical section tiny and avoids
     // lock-order entanglement with the per-device lock.
     size_t count;
@@ -103,12 +104,13 @@ IHS_HIDManagedDevice *IHS_HIDManagerOpenDevice(IHS_HIDManager *manager, const ch
     managed->manager = manager;
     managed->device = device;
     managed->lock = IHS_MutexCreate();
+    // Before other threads can find it in the list.
+    device->managed = managed;
     IHS_MutexLock(manager->devicesLock);
     managed->id = ++manager->lastDeviceId;
     IHS_HIDReportHolderInit(&managed->reportHolder, managed->id);
     IHS_ArrayListAppend(&manager->devices, &managed);
     IHS_MutexUnlock(manager->devicesLock);
-    device->managed = managed;
     IHS_HIDManagedDeviceOpened(managed);
     return managed;
 }
@@ -173,18 +175,21 @@ bool IHS_HIDManagerNotifyDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDev
     return IHS_SessionChannelControlSendHIDMsg(channel, &message);
 }
 
-void IHS_HIDManagerRemoveClosedDevice(IHS_HIDManager *manager, IHS_HIDManagedDevice *managed) {
+bool IHS_HIDManagerMarkDeviceClosed(IHS_HIDManager *manager, IHS_HIDManagedDevice *managed) {
     // Deferred-free model: flip `closed` under the list lock so concurrent Find* callers
-    // stop returning this slot, but leave the IHS_HIDManagedDevice * itself valid. Any
-    // thread that already obtained the pointer before the flag flipped continues to see
-    // live memory; the slot is reclaimed in IHS_HIDManagerDestroy. The inner IHS_HIDDevice
-    // is freed by the caller (IHS_HIDManagedDeviceClose) right after this returns —
-    // callers using `managed->device` racing against close is a separate, pre-existing
-    // hazard that this change does not address.
+    // stop returning this slot, but leave the IHS_HIDManagedDevice * and its device valid.
+    // Any thread that already obtained the pointer before the flag flipped continues to see
+    // live memory; the slot is reclaimed in IHS_HIDManagerDestroy. The device's own lock
+    // waits for a poll to finish, and none starts after. Its other callbacks can still
+    // overlap its `close`, which runs without the lock as they may take locks of their own.
     IHS_SessionLog(manager->session, IHS_LogLevelDebug, "HID", "MarkDeviceClosed, id=%u", managed->id);
+    IHS_MutexLock(managed->lock);
     IHS_MutexLock(manager->devicesLock);
+    bool first = !managed->closed;
     managed->closed = true;
     IHS_MutexUnlock(manager->devicesLock);
+    IHS_MutexUnlock(managed->lock);
+    return first;
 }
 
 void IHS_HIDManagerAddProvider(IHS_HIDManager *manager, IHS_HIDProvider *provider) {
@@ -227,9 +232,10 @@ static uint64_t HIDPollTick(int runCount, void *context) {
     for (size_t i = 0; i < count; ++i) {
         IHS_HIDManagedDevice *managed = snapshot[i];
         if (managed->device->cls->poll == NULL) continue;
-        IHS_HIDDeviceLock(managed->device);
-        int result = managed->device->cls->poll(managed->device);
-        IHS_HIDDeviceUnlock(managed->device);
+        IHS_MutexLock(managed->lock);
+        // It may have been closed since the snapshot.
+        int result = managed->closed ? 0 : managed->device->cls->poll(managed->device);
+        IHS_MutexUnlock(managed->lock);
         if (result > 0) {
             anyData = true;
         } else if (result < 0) {

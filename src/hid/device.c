@@ -44,11 +44,10 @@ void IHS_HIDManagedDeviceClose(IHS_HIDManagedDevice *managed) {
     assert(managed != NULL);
     IHS_HIDDevice *device = managed->device;
     assert(managed->manager != NULL);
+    // Another thread may be closing it as well: the host, a poll that failed, and the end of the session all do.
+    if (!IHS_HIDManagerMarkDeviceClosed(managed->manager, managed)) return;
     device->cls->close(device);
     IHS_HIDManagerNotifyDeviceClosed(managed->manager, managed);
-    IHS_HIDManagerRemoveClosedDevice(managed->manager, managed);
-    device->managed = NULL;
-    device->cls->free(device);
 }
 
 int IHS_HIDDeviceWrite(IHS_HIDDevice *device, const uint8_t *data, size_t dataLen) {
