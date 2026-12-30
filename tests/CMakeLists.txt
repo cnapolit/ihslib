@@ -17,6 +17,7 @@ endfunction()
 add_subdirectory(common)
 
 ihs_add_test(arraylist test_arraylist.c)
+ihs_add_test(queue test_queue.c)
 ihs_add_test(enumeration test_enumeration.c)
 ihs_add_test(crypto test_crypto.c)
 

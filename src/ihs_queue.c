@@ -121,8 +121,10 @@ size_t IHS_QueuePollEach(IHS_Queue *queue, IHS_QueuePredicateFunction *predicate
     QueueNode *cur = queue->head, *prev = NULL;
     while (cur != NULL) {
         IHS_QueueItem *item = ItemFromNode(cur);
+        bool remove = predicate(item, predicateContext);
+        // Read only now: the predicate may have appended to the queue.
         QueueNode *next = cur->next;
-        if (predicate(item, predicateContext)) {
+        if (remove) {
             if (prev != NULL) {
                 prev->next = next;
             } else {

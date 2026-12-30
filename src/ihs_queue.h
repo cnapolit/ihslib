@@ -76,7 +76,7 @@ IHS_QueueItem *IHS_QueuePollBy(IHS_Queue *queue, IHS_QueuePredicateFunction *pre
 
 /**
  * Iterate through all items by calling \p predicate. If it returns true, remove the item from the queue after calling
- * \p destroy. The memory allocated for item will be freed.
+ * \p destroy. The memory allocated for item will be freed. \p predicate may append to the queue, but not remove from it.
  * @param queue
  * @param predicate
  * @param predicateContext
